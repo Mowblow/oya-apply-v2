@@ -1,0 +1,106 @@
+export type OpportunityCategory =
+  | 'scholarship'
+  | 'internship'
+  | 'job'
+  | 'grant'
+  | 'fellowship'
+  | 'other';
+
+export type DeadlineConfidence = 'high' | 'low' | 'none';
+export type SourceType = 'text' | 'link' | 'screenshot';
+export type OpportunityStatus = 'saved' | 'applied' | 'closed';
+export type ReminderKind = 'next_day' | 'halfway' | '7d' | '2d' | 'day_of';
+
+export interface UserProfile {
+  userId: string;
+  fullName: string;
+  firstName?: string;
+  email: string;
+  timezone: string;
+  remindersEnabled: boolean;
+  onboarded?: boolean;
+  nationality?: string;
+  countryOfResidence?: string;
+  educationLevel?: string;
+  institution?: string;
+  course?: string;
+  level?: string;
+  cgpa?: string;
+  cgpaScale?: '5.0' | '4.0' | string;
+  graduationYear?: string;
+}
+
+export interface Opportunity {
+  id: string;
+  userId: string;
+  title: string;
+  category: OpportunityCategory;
+  organisation: string;
+  deadlineAt: string | null; // UTC ISO string
+  deadlineSourceText: string;
+  deadlineConfidence: DeadlineConfidence;
+  opensAt: string | null;
+  benefits: string;
+  requirements: string[];
+  completedRequirements?: string[];
+  applicationUrl: string;
+  sourceType: SourceType;
+  rawInput: string;
+  status: OpportunityStatus;
+  appliedAt: string | null; // UTC ISO string
+  createdAt: string; // UTC ISO string
+  updatedAt?: string;
+}
+
+export interface Reminder {
+  id: string; // opportunityId + '_' + kind
+  userId: string;
+  opportunityId: string;
+  kind: ReminderKind;
+  sendAt: string; // UTC ISO string
+  sentAt: string | null;
+  cancelledAt: string | null;
+  actionToken: string;
+}
+
+export interface ExtractedDeadline {
+  date: string | null; // YYYY-MM-DD
+  time: string | null; // HH:mm
+  timezone: string | null;
+  sourceText: string | null;
+  confidence: DeadlineConfidence;
+  reason: string | null;
+}
+
+export interface OtherDateItem {
+  label: string;
+  date: string;
+}
+
+export interface ExtractionResult {
+  isOpportunity: boolean;
+  title: string;
+  category: OpportunityCategory;
+  organisation: string | null;
+  deadline: ExtractedDeadline;
+  opensOn: string | null;
+  otherDates: OtherDateItem[];
+  benefits: string[];
+  requirements: string[];
+  applicationUrl: string | null;
+  missing: string[];
+}
+
+export interface ExtractApiResponse {
+  ok: boolean;
+  fallbackToText?: boolean;
+  message?: string;
+  error?: string;
+  extraction?: ExtractionResult;
+  deadlineAtIso?: string | null;
+  resolvedTimezone?: string;
+  defaultedTime?: boolean;
+  model?: string;
+  rawResponse?: string;
+  loggedByServer?: boolean;
+}

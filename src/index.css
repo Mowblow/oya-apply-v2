@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --oya-bg: #fdfffc;
+  --oya-surface: #eef3f8;
+  --oya-text: #17253a;
+  --oya-muted: #4e5a6a;
+  --oya-border: #c9d3de;
+  --oya-applied-bg: #e2f4e0;
+  --oya-applied-text: #2b6e26;
+  color-scheme: light;
+}
+
+html.dark {
+  --oya-bg: #0e1621;
+  --oya-surface: #172334;
+  --oya-text: #f3f7fb;
+  --oya-muted: #b0becf;
+  --oya-border: #2c3e55;
+  --oya-applied-bg: #173620;
+  --oya-applied-text: #9ae396;
+  color-scheme: dark;
+}
+
+@layer base {
+  html {
+    font-family: 'Atkinson Hyperlegible', system-ui, -apple-system, sans-serif;
+    font-size: 16px;
+    background-color: var(--oya-bg);
+    color: var(--oya-text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--oya-bg);
+    color: var(--oya-text);
+    font-size: 16px;
+    line-height: 1.5;
+  }
+
+  h1, h2, h3, h4, .font-heading {
+    font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+    font-weight: 800;
+  }
+}
+
+.font-heading {
+  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  font-weight: 800;
+}
+
+.font-body {
+  font-family: 'Atkinson Hyperlegible', system-ui, -apple-system, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

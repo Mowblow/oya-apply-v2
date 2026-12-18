@@ -1,0 +1,979 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
+import { isUserEmailReady, mapFirebaseAuthError } from './lib/authHelpers';
+import {
+  createOpportunityWithReminders,
+  deleteOpportunityWithReminders,
+  deleteUserAccountData,
+  ensureUserProfile,
+  logExtractionClientFallback,
+  subscribeOpportunities,
+  subscribeReminders,
+  toggleOpportunityApplied,
+  updateOpportunityChecklist,
+  updateOpportunityDetails,
+  updateUserProfileDoc,
+} from './lib/firestoreStore';
+import {
+  fetchAppliedUpdatesApi,
+  profileToSyncUser,
+  sendTestReminderApi,
+  syncRemindersApi,
+} from './lib/remindersClient';
+import { buildDemoSeedData } from './lib/demoData';
+import { computeReminderSchedule } from './lib/deadline';
+import {
+  applyThemeToDocument,
+  getSystemPrefersDark,
+  readStoredThemePreference,
+  resolveEffectiveTheme,
+  toggleEffectiveTheme,
+  writeStoredThemePreference,
+  type ThemePreference,
+} from './lib/theme';
+import { AddScreen, type AddDraftState } from './components/AddScreen';
+import {
+  ConfirmScreen,
+  extractionToConfirmDraft,
+  opportunityToConfirmDraft,
+  type ConfirmDraft,
+} from './components/ConfirmScreen';
+import { DetailScreen } from './components/DetailScreen';
+import { OnboardingScreen } from './components/OnboardingScreen';
+import { ProfileScreen } from './components/ProfileScreen';
+import { TrackerScreen, type FilterChip } from './components/TrackerScreen';
+import { VerifyEmailScreen } from './components/VerifyEmailScreen';
+import { WelcomeScreen } from './components/WelcomeScreen';
+import type {
+  ExtractApiResponse,
+  Opportunity,
+  Reminder,
+  SourceType,
+  UserProfile,
+} from './types';
+
+type Screen = 'tracker' | 'add' | 'confirm' | 'detail' | 'profile';
+
+const DEMO_STORAGE_KEY = 'oya_apply_demo_v1';
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [isDemo, setIsDemo] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('autostart') === '1';
+  });
+  const isDemoRef = useRef(isDemo);
+  isDemoRef.current = isDemo;
+  const pendingSignupNameRef = useRef<string | undefined>(undefined);
+  const reconciledUidRef = useRef<string | null>(null);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
+
+  const [screen, setScreen] = useState<Screen>('tracker');
+  const [trackerTab, setTrackerTab] = useState<'tracker' | 'applied'>('tracker');
+  const [filter, setFilter] = useState<FilterChip>('all');
+  const [selectedOppId, setSelectedOppId] = useState<string | null>(null);
+  const [confirmDraft, setConfirmDraft] = useState<ConfirmDraft | null>(null);
+
+  const [addDraft, setAddDraft] = useState<AddDraftState>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const sharedText = params.get('text') || '';
+    const sharedUrl = params.get('url') || '';
+    if (sharedUrl && !sharedText) {
+      return { tab: 'link', text: '', url: sharedUrl, images: [] };
+    }
+    return {
+      tab: 'text',
+      text: [params.get('title'), sharedText, sharedUrl].filter(Boolean).join('\n'),
+      url: '',
+      images: [],
+    };
+  });
+
+  const [profileReturnScreen, setProfileReturnScreen] = useState<'tracker' | 'confirm'>('tracker');
+  const [profileFocusField, setProfileFocusField] = useState<keyof UserProfile | undefined>(
+    undefined
+  );
+
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    readStoredThemePreference()
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    getSystemPrefersDark()
+  );
+  const effectiveTheme = resolveEffectiveTheme(themePreference, systemPrefersDark);
+
+  useEffect(() => {
+    applyThemeToDocument(effectiveTheme);
+  }, [effectiveTheme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const handleChangeThemePreference = (nextPref: ThemePreference) => {
+    setThemePreference(nextPref);
+    writeStoredThemePreference(nextPref);
+  };
+
+  const handleToggleTheme = () => {
+    handleChangeThemePreference(toggleEffectiveTheme(effectiveTheme));
+  };
+
+  // Scroll to top cleanly on screen changes
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [screen, trackerTab]);
+
+  // Firebase Auth listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      if (nextUser) {
+        setIsDemo(false);
+        if (isUserEmailReady(nextUser)) {
+          setDataLoading(true);
+          try {
+            const loadedProfile = await ensureUserProfile(
+              nextUser,
+              pendingSignupNameRef.current
+            );
+            pendingSignupNameRef.current = undefined;
+            setProfile(loadedProfile);
+            const idToken = await nextUser.getIdToken().catch(() => null);
+            void syncRemindersApi(idToken, {
+              action: 'sync_user',
+              user: profileToSyncUser(loadedProfile)!,
+            });
+          } catch (err) {
+            console.error(err);
+            setDataLoading(false);
+          }
+        } else {
+          setProfile(null);
+          setOpportunities([]);
+          setReminders([]);
+          setDataLoading(false);
+        }
+      } else if (!isDemoRef.current) {
+        setProfile(null);
+        reconciledUidRef.current = null;
+      }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  // Firestore real-time subscriptions gated strictly on authReady & verified user
+  useEffect(() => {
+    if (!authReady || !user || !isUserEmailReady(user)) return;
+    setDataLoading(true);
+    const unsubOpps = subscribeOpportunities(user.uid, (items) => {
+      setOpportunities(items);
+      setDataLoading(false);
+    });
+    const unsubRems = subscribeReminders(user.uid, (items) => {
+      setReminders(items);
+    });
+    return () => {
+      unsubOpps();
+      unsubRems();
+    };
+  }, [authReady, user]);
+
+  // Reconcile one-click "I've already applied" & unsubscribe links clicked from emails
+  useEffect(() => {
+    if (!authReady || !user || !isUserEmailReady(user) || !profile || dataLoading) return;
+    if (reconciledUidRef.current === user.uid) return;
+    reconciledUidRef.current = user.uid;
+
+    void (async () => {
+      const idToken = await user.getIdToken().catch(() => null);
+      const updates = await fetchAppliedUpdatesApi(idToken);
+      if (!updates?.ok || !updates.dbConfigured) return;
+
+      const appliedSet = new Set(updates.appliedOpportunityIds || []);
+      for (const opp of opportunities) {
+        if (appliedSet.has(opp.id) && opp.status !== 'applied') {
+          const related = reminders.filter((r) => r.opportunityId === opp.id);
+          await toggleOpportunityApplied(opp.id, true, related).catch(() => {});
+        }
+      }
+
+      if (updates.remindersEnabled === false && profile.remindersEnabled !== false) {
+        await updateUserProfileDoc(user.uid, { remindersEnabled: false }).catch(() => {});
+        setProfile((prev) => (prev ? { ...prev, remindersEnabled: false } : prev));
+      }
+    })();
+  }, [authReady, user, profile, dataLoading, opportunities, reminders]);
+
+  // Demo mode initialization & localStorage persistence
+  useEffect(() => {
+    if (!isDemo || user) return;
+    const params = new URLSearchParams(window.location.search);
+    const forceOnboarding = params.get('onboarding') === '1';
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Lagos';
+    if (!forceOnboarding) {
+      try {
+        const saved = localStorage.getItem(DEMO_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved) as {
+            profile: UserProfile;
+            opportunities: Opportunity[];
+            reminders: Reminder[];
+          };
+          if (parsed?.profile && Array.isArray(parsed?.opportunities)) {
+            setProfile(parsed.profile);
+            setOpportunities(parsed.opportunities);
+            setReminders(parsed.reminders || []);
+            return;
+          }
+        }
+      } catch {
+        // ignore corrupt localStorage
+      }
+    }
+    const seed = buildDemoSeedData(browserTz);
+    if (forceOnboarding) {
+      seed.profile = {
+        userId: seed.profile.userId,
+        fullName: seed.profile.fullName,
+        firstName: seed.profile.firstName,
+        email: seed.profile.email,
+        timezone: seed.profile.timezone,
+        remindersEnabled: true,
+        onboarded: false,
+      };
+    }
+    setProfile(seed.profile);
+    setOpportunities(seed.opportunities);
+    setReminders(seed.reminders);
+  }, [isDemo, user]);
+
+  useEffect(() => {
+    if (!isDemo || user || !profile) return;
+    try {
+      localStorage.setItem(
+        DEMO_STORAGE_KEY,
+        JSON.stringify({ profile, opportunities, reminders })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [isDemo, user, profile, opportunities, reminders]);
+
+  // Auto-open Add screen if shared content arrived via query params
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if ((params.get('text') || params.get('url')) && (user || isDemo)) {
+      setScreen('add');
+    }
+  }, [user, isDemo]);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      setScreen('tracker');
+    } catch (err) {
+      setAuthError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEmailSignIn = async (email: string, password: string) => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithEmailAndPassword(auth, email, password);
+      setScreen('tracker');
+    } catch (err) {
+      setAuthError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEmailSignUp = async (fullName: string, email: string, password: string) => {
+    setAuthError(null);
+    setAuthLoading(true);
+    pendingSignupNameRef.current = fullName;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email, password);
+      await updateProfile(cred.user, { displayName: fullName }).catch(() => {});
+      await sendEmailVerification(cred.user).catch(() => {});
+      setScreen('tracker');
+    } catch (err) {
+      pendingSignupNameRef.current = undefined;
+      setAuthError(mapFirebaseAuthError(err));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handlePasswordReset = async (email: string) => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err || '');
+      if (!raw.includes('auth/user-not-found')) {
+        setAuthError(mapFirebaseAuthError(err));
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleCheckVerified = async (): Promise<boolean> => {
+    const current = auth.currentUser;
+    if (!current) return false;
+    await current.reload();
+    await current.getIdToken(true);
+    const refreshed = auth.currentUser;
+    if (refreshed && isUserEmailReady(refreshed)) {
+      setUser(refreshed);
+      const loadedProfile = await ensureUserProfile(
+        refreshed,
+        pendingSignupNameRef.current
+      );
+      pendingSignupNameRef.current = undefined;
+      setProfile(loadedProfile);
+      const idToken = await refreshed.getIdToken().catch(() => null);
+      void syncRemindersApi(idToken, {
+        action: 'sync_user',
+        user: profileToSyncUser(loadedProfile)!,
+      });
+      return true;
+    }
+    return false;
+  };
+
+  const handleResendVerification = async () => {
+    const current = auth.currentUser;
+    if (!current) return;
+    await sendEmailVerification(current);
+  };
+
+  const handleEnterDemo = () => {
+    setAuthError(null);
+    setIsDemo(true);
+    setScreen('tracker');
+  };
+
+  const handleSignOut = async () => {
+    if (isDemo) {
+      setIsDemo(false);
+      setProfile(null);
+      setOpportunities([]);
+      setReminders([]);
+      setScreen('tracker');
+      return;
+    }
+    await signOut(auth);
+    setOpportunities([]);
+    setReminders([]);
+    setScreen('tracker');
+  };
+
+  const handleDeleteAccount = async () => {
+    if (isDemo && !user) {
+      try {
+        localStorage.removeItem(DEMO_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      setIsDemo(false);
+      setProfile(null);
+      setOpportunities([]);
+      setReminders([]);
+      setScreen('tracker');
+      return;
+    }
+
+    if (!user) return;
+    const idToken = await getIdToken();
+    await syncRemindersApi(idToken, { action: 'delete_account' });
+    await deleteUserAccountData(user.uid);
+    try {
+      await deleteUser(user);
+    } catch {
+      // If Firebase Auth requires recent login, Firestore data is already wiped; sign out cleanly
+    }
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore if deleteUser already signed out
+    }
+    setProfile(null);
+    setOpportunities([]);
+    setReminders([]);
+    setScreen('tracker');
+  };
+
+  const getIdToken = async (): Promise<string | null> => {
+    if (!auth.currentUser) return null;
+    try {
+      return await auth.currentUser.getIdToken();
+    } catch {
+      return null;
+    }
+  };
+
+  const handleExtracted = (
+    result: ExtractApiResponse,
+    sourceType: SourceType,
+    rawInput: string
+  ) => {
+    if (!result.extraction) return;
+    const tz = profile?.timezone || result.resolvedTimezone || 'Africa/Lagos';
+    const draft = extractionToConfirmDraft({
+      extraction: result.extraction,
+      deadlineAtIso: result.deadlineAtIso ?? null,
+      resolvedTimezone: tz,
+      defaultedTime: Boolean(result.defaultedTime),
+      sourceType,
+      rawInput,
+    });
+    setConfirmDraft(draft);
+    setScreen('confirm');
+  };
+
+  const handleSaveConfirm = async (payload: {
+    mode: 'create' | 'edit';
+    existingId?: string;
+    title: string;
+    category: Opportunity['category'];
+    organisation: string;
+    deadlineAt: string | null;
+    deadlineSourceText: string;
+    deadlineConfidence: Opportunity['deadlineConfidence'];
+    opensAt: string | null;
+    benefits: string;
+    requirements: string[];
+    applicationUrl: string;
+    sourceType: SourceType;
+    rawInput: string;
+  }) => {
+    const tz = profile?.timezone || 'Africa/Lagos';
+
+    if (isDemo && !user) {
+      if (payload.mode === 'edit' && payload.existingId) {
+        setOpportunities((prev) =>
+          prev.map((o) =>
+            o.id === payload.existingId
+              ? {
+                  ...o,
+                  title: payload.title,
+                  category: payload.category,
+                  organisation: payload.organisation,
+                  deadlineAt: payload.deadlineAt,
+                  deadlineSourceText: payload.deadlineSourceText,
+                  deadlineConfidence: payload.deadlineConfidence,
+                  opensAt: payload.opensAt,
+                  benefits: payload.benefits,
+                  requirements: payload.requirements,
+                  applicationUrl: payload.applicationUrl,
+                }
+              : o
+          )
+        );
+        const schedule = computeReminderSchedule(payload.deadlineAt, tz);
+        setReminders((prev) => [
+          ...prev.filter((r) => r.opportunityId !== payload.existingId),
+          ...schedule.upcoming.map((s) => ({
+            id: `${payload.existingId}_${s.kind}`,
+            userId: 'demo-student',
+            opportunityId: payload.existingId!,
+            kind: s.kind,
+            sendAt: s.sendAtIso,
+            sentAt: null,
+            cancelledAt: null,
+            actionToken: `demo_${payload.existingId}_${s.kind}`,
+          })),
+        ]);
+        setSelectedOppId(payload.existingId);
+        setScreen('detail');
+        return;
+      }
+
+      const newId = `opp_${Date.now()}`;
+      const newOpp: Opportunity = {
+        id: newId,
+        userId: 'demo-student',
+        title: payload.title,
+        category: payload.category,
+        organisation: payload.organisation,
+        deadlineAt: payload.deadlineAt,
+        deadlineSourceText: payload.deadlineSourceText,
+        deadlineConfidence: payload.deadlineConfidence,
+        opensAt: payload.opensAt,
+        benefits: payload.benefits,
+        requirements: payload.requirements,
+        applicationUrl: payload.applicationUrl,
+        sourceType: payload.sourceType,
+        rawInput: payload.rawInput,
+        status: 'saved',
+        appliedAt: null,
+        createdAt: new Date().toISOString(),
+      };
+      const schedule = computeReminderSchedule(payload.deadlineAt, tz);
+      const newRems: Reminder[] = schedule.upcoming.map((s) => ({
+        id: `${newId}_${s.kind}`,
+        userId: 'demo-student',
+        opportunityId: newId,
+        kind: s.kind,
+        sendAt: s.sendAtIso,
+        sentAt: null,
+        cancelledAt: null,
+        actionToken: `demo_${newId}_${s.kind}`,
+      }));
+
+      setOpportunities((prev) => [newOpp, ...prev]);
+      setReminders((prev) => [...prev, ...newRems]);
+      setAddDraft({ tab: 'text', text: '', url: '', images: [] });
+      setConfirmDraft(null);
+      setSelectedOppId(newId);
+      setTrackerTab('tracker');
+      setScreen('detail');
+      return;
+    }
+
+    if (!user) return;
+
+    if (payload.mode === 'edit' && payload.existingId) {
+      await updateOpportunityDetails(
+        user.uid,
+        payload.existingId,
+        tz,
+        {
+          title: payload.title,
+          category: payload.category,
+          organisation: payload.organisation,
+          deadlineAt: payload.deadlineAt,
+          deadlineSourceText: payload.deadlineSourceText,
+          deadlineConfidence: payload.deadlineConfidence,
+          opensAt: payload.opensAt,
+          benefits: payload.benefits,
+          requirements: payload.requirements,
+          applicationUrl: payload.applicationUrl,
+        },
+        reminders
+      );
+      const existingOpp = opportunities.find((o) => o.id === payload.existingId);
+      const idToken = await getIdToken();
+      void syncRemindersApi(idToken, {
+        action: 'sync_opportunity',
+        user: profileToSyncUser(profile),
+        opportunity: {
+          id: payload.existingId,
+          title: payload.title,
+          benefits: payload.benefits,
+          requirements: payload.requirements,
+          completedRequirements: existingOpp?.completedRequirements || [],
+          applicationUrl: payload.applicationUrl,
+          deadlineAt: payload.deadlineAt,
+          status: existingOpp?.status || 'saved',
+        },
+      });
+      setConfirmDraft(null);
+      setSelectedOppId(payload.existingId);
+      setScreen('detail');
+      return;
+    }
+
+    const newId = await createOpportunityWithReminders(user.uid, tz, {
+      title: payload.title,
+      category: payload.category,
+      organisation: payload.organisation,
+      deadlineAt: payload.deadlineAt,
+      deadlineSourceText: payload.deadlineSourceText,
+      deadlineConfidence: payload.deadlineConfidence,
+      opensAt: payload.opensAt,
+      benefits: payload.benefits,
+      requirements: payload.requirements,
+      completedRequirements: [],
+      applicationUrl: payload.applicationUrl,
+      sourceType: payload.sourceType,
+      rawInput: payload.rawInput,
+      status: 'saved',
+    });
+
+    const idToken = await getIdToken();
+    void syncRemindersApi(idToken, {
+      action: 'sync_opportunity',
+      user: profileToSyncUser(profile),
+      opportunity: {
+        id: newId,
+        title: payload.title,
+        benefits: payload.benefits,
+        requirements: payload.requirements,
+        completedRequirements: [],
+        applicationUrl: payload.applicationUrl,
+        deadlineAt: payload.deadlineAt,
+        status: 'saved',
+      },
+    });
+
+    setAddDraft({ tab: 'text', text: '', url: '', images: [] });
+    setConfirmDraft(null);
+    setSelectedOppId(newId);
+    setTrackerTab('tracker');
+    setScreen('detail');
+  };
+
+  const handleToggleApplied = async (opp: Opportunity, nextApplied: boolean) => {
+    const related = reminders.filter((r) => r.opportunityId === opp.id);
+
+    if (isDemo && !user) {
+      const nowIso = new Date().toISOString();
+      setOpportunities((prev) =>
+        prev.map((o) =>
+          o.id === opp.id
+            ? {
+                ...o,
+                status: nextApplied ? 'applied' : 'saved',
+                appliedAt: nextApplied ? nowIso : null,
+              }
+            : o
+        )
+      );
+      setReminders((prev) =>
+        prev.map((r) =>
+          r.opportunityId === opp.id
+            ? { ...r, cancelledAt: nextApplied ? nowIso : null }
+            : r
+        )
+      );
+      return;
+    }
+
+    await toggleOpportunityApplied(opp.id, nextApplied, related);
+    const idToken = await getIdToken();
+    void syncRemindersApi(idToken, {
+      action: 'sync_opportunity',
+      user: profileToSyncUser(profile),
+      opportunity: {
+        id: opp.id,
+        title: opp.title,
+        benefits: opp.benefits,
+        requirements: opp.requirements,
+        completedRequirements: opp.completedRequirements || [],
+        applicationUrl: opp.applicationUrl,
+        deadlineAt: opp.deadlineAt,
+        status: nextApplied ? 'applied' : 'saved',
+      },
+    });
+  };
+
+  const handleDeleteOpportunity = async (opp: Opportunity) => {
+    const related = reminders.filter((r) => r.opportunityId === opp.id);
+    if (isDemo && !user) {
+      setOpportunities((prev) => prev.filter((o) => o.id !== opp.id));
+      setReminders((prev) => prev.filter((r) => r.opportunityId !== opp.id));
+      setSelectedOppId(null);
+      setScreen('tracker');
+      return;
+    }
+    await deleteOpportunityWithReminders(opp.id, related);
+    const idToken = await getIdToken();
+    void syncRemindersApi(idToken, {
+      action: 'delete_opportunity',
+      user: profileToSyncUser(profile),
+      opportunityId: opp.id,
+    });
+    setSelectedOppId(null);
+    setScreen('tracker');
+  };
+
+  const handleToggleRequirement = async (opp: Opportunity, requirement: string) => {
+    const current = opp.completedRequirements || [];
+    const exists = current.includes(requirement);
+    const next = exists
+      ? current.filter((item) => item !== requirement)
+      : [...current, requirement];
+
+    if (isDemo && !user) {
+      setOpportunities((prev) =>
+        prev.map((o) =>
+          o.id === opp.id ? { ...o, completedRequirements: next } : o
+        )
+      );
+      return;
+    }
+
+    setOpportunities((prev) =>
+      prev.map((o) =>
+        o.id === opp.id ? { ...o, completedRequirements: next } : o
+      )
+    );
+    await updateOpportunityChecklist(opp.id, next);
+    const idToken = await getIdToken();
+    void syncRemindersApi(idToken, {
+      action: 'sync_checklist',
+      user: profileToSyncUser(profile),
+      opportunityId: opp.id,
+      completedRequirements: next,
+    });
+  };
+
+  const handleSendTestReminder = async (
+    opp: Opportunity
+  ): Promise<{ ok: boolean; sentTo?: string; subject?: string; message?: string }> => {
+    if (isDemo && !user) {
+      return {
+        ok: false,
+        message: 'Sign in with your account first to send a real reminder email.',
+      };
+    }
+    const idToken = await getIdToken();
+    return sendTestReminderApi(idToken, {
+      opportunityId: opp.id,
+      user: profileToSyncUser(profile),
+      opportunity: {
+        id: opp.id,
+        title: opp.title,
+        benefits: opp.benefits,
+        requirements: opp.requirements,
+        completedRequirements: opp.completedRequirements || [],
+        applicationUrl: opp.applicationUrl,
+        deadlineAt: opp.deadlineAt,
+        status: opp.status,
+      },
+    });
+  };
+
+  const handleSaveProfile = async (updates: Partial<Omit<UserProfile, 'userId'>>) => {
+    if (isDemo && !user) {
+      setProfile((prev) => (prev ? { ...prev, ...updates } : null));
+      return;
+    }
+    if (!user) return;
+    await updateUserProfileDoc(user.uid, updates);
+    const nextProfile = profile ? { ...profile, ...updates } : null;
+    setProfile(nextProfile);
+    if (nextProfile) {
+      const idToken = await getIdToken();
+      void syncRemindersApi(idToken, {
+        action: 'sync_user',
+        user: profileToSyncUser(nextProfile)!,
+      });
+    }
+  };
+
+  if (!authReady && !isDemo) {
+    return (
+      <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] flex items-center justify-center p-6">
+        <p className="font-heading text-[18px] text-[var(--oya-muted)]">Loading Oya Apply...</p>
+      </div>
+    );
+  }
+
+  if (!user && !isDemo) {
+    return (
+      <WelcomeScreen
+        onGoogleSignIn={handleGoogleSignIn}
+        onEmailSignIn={handleEmailSignIn}
+        onEmailSignUp={handleEmailSignUp}
+        onPasswordReset={handlePasswordReset}
+        onEnterDemo={handleEnterDemo}
+        authLoading={authLoading}
+        authError={authError}
+        onClearAuthError={() => setAuthError(null)}
+        effectiveTheme={effectiveTheme}
+        onToggleTheme={handleToggleTheme}
+      />
+    );
+  }
+
+  if (user && !isUserEmailReady(user)) {
+    return (
+      <VerifyEmailScreen
+        email={user.email || ''}
+        effectiveTheme={effectiveTheme}
+        onToggleTheme={handleToggleTheme}
+        onCheckVerified={handleCheckVerified}
+        onResendVerification={handleResendVerification}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  if (profile && profile.onboarded !== true) {
+    return (
+      <OnboardingScreen
+        profile={profile}
+        onSaveProfile={handleSaveProfile}
+        effectiveTheme={effectiveTheme}
+        onToggleTheme={handleToggleTheme}
+      />
+    );
+  }
+
+  if (user && !profile) {
+    return (
+      <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] flex items-center justify-center p-6">
+        <p className="font-heading text-[18px] text-[var(--oya-muted)]">Setting up your account...</p>
+      </div>
+    );
+  }
+
+  const selectedOpportunity =
+    opportunities.find((o) => o.id === selectedOppId) || null;
+  const openProfileFrom = (from: 'tracker' | 'confirm', field?: keyof UserProfile) => {
+    setProfileReturnScreen(from);
+    setProfileFocusField(field);
+    setScreen('profile');
+  };
+
+  return (
+    <>
+      {screen === 'tracker' && (
+        <TrackerScreen
+          activeTab={trackerTab}
+          onTabChange={setTrackerTab}
+          opportunities={opportunities}
+          loading={dataLoading}
+          filter={filter}
+          onFilterChange={setFilter}
+          profile={profile}
+          photoURL={user?.photoURL || null}
+          isDemo={isDemo && !user}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onOpenAdd={() => setScreen('add')}
+          onSelectOpportunity={(opp) => {
+            setSelectedOppId(opp.id);
+            setScreen('detail');
+          }}
+          onOpenProfile={() => openProfileFrom('tracker')}
+          onUndoApplied={(opp) => handleToggleApplied(opp, false)}
+        />
+      )}
+
+      {screen === 'add' && (
+        <AddScreen
+          draft={addDraft}
+          onDraftChange={setAddDraft}
+          userTimezone={profile?.timezone || 'Africa/Lagos'}
+          getIdToken={getIdToken}
+          onBack={() => setScreen('tracker')}
+          onExtracted={handleExtracted}
+          onLogClientFallback={async (inputType, model, rawResponse, error) => {
+            if (user) {
+              await logExtractionClientFallback({
+                userId: user.uid,
+                inputType,
+                model,
+                rawResponse,
+                error,
+              });
+            }
+          }}
+        />
+      )}
+
+      {screen === 'confirm' && confirmDraft && (
+        <ConfirmScreen
+          initialDraft={confirmDraft}
+          profile={profile}
+          onBack={() => {
+            if (confirmDraft.mode === 'edit') {
+              setScreen('detail');
+            } else {
+              setScreen('add');
+            }
+          }}
+          onCancel={() => {
+            setConfirmDraft(null);
+            setScreen(confirmDraft.mode === 'edit' ? 'detail' : 'tracker');
+          }}
+          onOpenProfileField={(field) => openProfileFrom('confirm', field)}
+          onSave={handleSaveConfirm}
+        />
+      )}
+
+      {screen === 'detail' && selectedOpportunity && (
+        <DetailScreen
+          opportunity={selectedOpportunity}
+          reminders={reminders}
+          profile={profile}
+          onBack={() => setScreen('tracker')}
+          onEdit={(opp) => {
+            const tz = profile?.timezone || 'Africa/Lagos';
+            setConfirmDraft(opportunityToConfirmDraft(opp, tz));
+            setScreen('confirm');
+          }}
+          onToggleApplied={handleToggleApplied}
+          onDelete={handleDeleteOpportunity}
+          onToggleRequirement={handleToggleRequirement}
+          onSendTestReminder={handleSendTestReminder}
+        />
+      )}
+
+      {screen === 'detail' && !selectedOpportunity && (
+        <TrackerScreen
+          activeTab={trackerTab}
+          onTabChange={setTrackerTab}
+          opportunities={opportunities}
+          loading={dataLoading}
+          filter={filter}
+          onFilterChange={setFilter}
+          profile={profile}
+          photoURL={user?.photoURL || null}
+          isDemo={isDemo && !user}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onOpenAdd={() => setScreen('add')}
+          onSelectOpportunity={(opp) => {
+            setSelectedOppId(opp.id);
+            setScreen('detail');
+          }}
+          onOpenProfile={() => openProfileFrom('tracker')}
+          onUndoApplied={(opp) => handleToggleApplied(opp, false)}
+        />
+      )}
+
+      {screen === 'profile' && profile && (
+        <ProfileScreen
+          profile={profile}
+          isDemo={isDemo && !user}
+          backLabel={profileReturnScreen === 'confirm' ? 'Back' : 'Tracker'}
+          focusField={profileFocusField}
+          themePreference={themePreference}
+          onChangeThemePreference={handleChangeThemePreference}
+          onBack={() => setScreen(profileReturnScreen)}
+          onSaveProfile={handleSaveProfile}
+          onSignOut={handleSignOut}
+          onDeleteAccount={handleDeleteAccount}
+        />
+      )}
+    </>
+  );
+}

@@ -1,0 +1,274 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isResourceOwner() {
+      return isSignedIn() && existing().userId == request.auth.uid;
+    }
+
+    function optStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optStrOrNull(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optTimestampOrNull(data, key) {
+      return !(key in data) || data[key] == null || data[key] is timestamp;
+    }
+
+    function isValidRequirements(reqs) {
+      return reqs is list && reqs.size() <= 25 && (reqs.size() == 0 || (reqs[0] is string && reqs[0].size() <= 300));
+    }
+
+    function optBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['userId', 'fullName', 'email', 'timezone', 'remindersEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'fullName',
+          'firstName',
+          'email',
+          'timezone',
+          'remindersEnabled',
+          'onboarded',
+          'nationality',
+          'countryOfResidence',
+          'educationLevel',
+          'institution',
+          'course',
+          'level',
+          'cgpa',
+          'cgpaScale',
+          'graduationYear',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == uid
+        && isValidId(data.userId)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && optStr(data, 'firstName', 80)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80
+        && data.remindersEnabled is bool
+        && optBool(data, 'onboarded')
+        && optStr(data, 'nationality', 80)
+        && optStr(data, 'countryOfResidence', 80)
+        && optStr(data, 'educationLevel', 80)
+        && optStr(data, 'institution', 160)
+        && optStr(data, 'course', 160)
+        && optStr(data, 'level', 40)
+        && optStr(data, 'cgpa', 20)
+        && optStr(data, 'cgpaScale', 10)
+        && optStr(data, 'graduationYear', 10)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOpportunity(data) {
+      return data.keys().hasAll(['userId', 'title', 'category', 'organisation', 'deadlineSourceText', 'deadlineConfidence', 'benefits', 'requirements', 'applicationUrl', 'sourceType', 'rawInput', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'category', 'organisation', 'deadlineAt', 'deadlineSourceText', 'deadlineConfidence', 'opensAt', 'benefits', 'requirements', 'applicationUrl', 'sourceType', 'rawInput', 'status', 'appliedAt', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.category in ['scholarship', 'internship', 'job', 'grant', 'fellowship', 'other']
+        && data.organisation is string && data.organisation.size() <= 200
+        && optTimestampOrNull(data, 'deadlineAt')
+        && data.deadlineSourceText is string && data.deadlineSourceText.size() <= 500
+        && data.deadlineConfidence in ['high', 'low', 'none']
+        && optStrOrNull(data, 'opensAt', 60)
+        && data.benefits is string && data.benefits.size() <= 2000
+        && isValidRequirements(data.requirements)
+        && data.applicationUrl is string && data.applicationUrl.size() <= 1000
+        && data.sourceType in ['text', 'link', 'screenshot']
+        && data.rawInput is string && data.rawInput.size() <= 15000
+        && data.status in ['saved', 'applied', 'closed']
+        && optTimestampOrNull(data, 'appliedAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReminder(data, reminderId) {
+      return data.keys().hasAll(['userId', 'opportunityId', 'kind', 'sendAt', 'actionToken', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'opportunityId', 'kind', 'sendAt', 'sentAt', 'cancelledAt', 'actionToken', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.opportunityId is string
+        && isValidId(data.opportunityId)
+        && data.kind in ['7d', '3d', '1d', 'day_of']
+        && reminderId == data.opportunityId + '_' + data.kind
+        && data.sendAt is timestamp
+        && optTimestampOrNull(data, 'sentAt')
+        && optTimestampOrNull(data, 'cancelledAt')
+        && data.actionToken is string
+        && data.actionToken.size() >= 16
+        && data.actionToken.size() <= 128
+        && data.actionToken.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExtractionLog(data) {
+      return data.keys().hasAll(['userId', 'inputType', 'model', 'rawResponse', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'inputType', 'model', 'rawResponse', 'error', 'createdAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.inputType in ['text', 'link', 'screenshot']
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 100
+        && data.rawResponse is string && data.rawResponse.size() <= 20000
+        && optStrOrNull(data, 'error', 2000)
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isResourceOwner()
+        && isValidUserProfile(incoming(), uid)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName',
+          'firstName',
+          'email',
+          'timezone',
+          'remindersEnabled',
+          'onboarded',
+          'nationality',
+          'countryOfResidence',
+          'educationLevel',
+          'institution',
+          'course',
+          'level',
+          'cgpa',
+          'cgpaScale',
+          'graduationYear',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(uid) && isOwner(uid) && isResourceOwner();
+    }
+
+    match /opportunities/{opportunityId} {
+      allow get: if isValidId(opportunityId) && isResourceOwner();
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(opportunityId)
+        && isValidOpportunity(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(opportunityId)
+        && isResourceOwner()
+        && isValidOpportunity(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().sourceType == existing().sourceType
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'category',
+            'organisation',
+            'deadlineAt',
+            'deadlineSourceText',
+            'deadlineConfidence',
+            'opensAt',
+            'benefits',
+            'requirements',
+            'applicationUrl',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'appliedAt',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(opportunityId) && isResourceOwner();
+    }
+
+    match /reminders/{reminderId} {
+      allow get: if isValidId(reminderId) && isResourceOwner();
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(reminderId)
+        && isValidReminder(incoming(), reminderId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/opportunities/$(incoming().opportunityId))
+        && getAfter(/databases/$(database)/documents/opportunities/$(incoming().opportunityId)).data.userId == request.auth.uid;
+      allow update: if isVerifiedUser()
+        && isValidId(reminderId)
+        && isResourceOwner()
+        && isValidReminder(incoming(), reminderId)
+        && incoming().userId == existing().userId
+        && incoming().opportunityId == existing().opportunityId
+        && incoming().kind == existing().kind
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['sendAt', 'cancelledAt', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['cancelledAt', 'updatedAt'])
+        );
+      allow delete: if isVerifiedUser() && isValidId(reminderId) && isResourceOwner();
+    }
+
+    match /extractionLogs/{logId} {
+      allow get: if isValidId(logId) && isResourceOwner();
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidExtractionLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

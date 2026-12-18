@@ -1,0 +1,657 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import { DateTime } from 'luxon';
+import { buildDeadlineUtcIso, resolveValidTimezone } from '../src/lib/deadline.ts';
+import { classifyExtractionError } from './extractErrors.ts';
+import type {
+  ExtractApiResponse,
+  ExtractionResult,
+  OpportunityCategory,
+  SourceType,
+} from '../src/types.ts';
+
+const GEMINI_MODEL = 'gemini-4-hydrogen';
+
+let cachedAi: GoogleGenAI | null = null;
+function getAiClient(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAi;
+}
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+let cachedFbConfig: FirebaseAppletConfig | null = null;
+function getFirebaseConfig(): FirebaseAppletConfig | null {
+  if (cachedFbConfig) return cachedFbConfig;
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'firebase-applet-config.json'), 'utf8');
+    cachedFbConfig = JSON.parse(raw) as FirebaseAppletConfig;
+    return cachedFbConfig;
+  } catch {
+    return null;
+  }
+}
+
+function isPrivateOrBlockedHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '[::1]' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4Match = lower.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+
+function htmlToPlainText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+}
+
+export async function fetchLinkText(rawUrl: string): Promise<{
+  ok: boolean;
+  text?: string;
+  error?: string;
+}> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: 'Invalid URL format.' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only http and https links are supported.' };
+  }
+
+  if (isPrivateOrBlockedHostname(parsed.hostname)) {
+    return { ok: false, error: 'That URL cannot be fetched.' };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+      },
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Link returned status ${res.status}.` };
+    }
+    const contentType = res.headers.get('content-type') || '';
+    const rawBody = await res.text();
+    const cleaned = contentType.includes('text/plain') ? rawBody.trim() : htmlToPlainText(rawBody);
+    if (cleaned.length < 300) {
+      return {
+        ok: false,
+        error: `Fetched page text too short (${cleaned.length} chars).`,
+      };
+    }
+    return { ok: true, text: cleaned.slice(0, 14000) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to fetch link.',
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const extractionResponseSchema: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    isOpportunity: {
+      type: Type.BOOLEAN,
+      description: 'True only if the input describes a scholarship, internship, job, grant, fellowship, or student/career opportunity.',
+    },
+    title: {
+      type: Type.STRING,
+      description: 'Clear, clean title of the opportunity without asterisks or emojis.',
+    },
+    category: {
+      type: Type.STRING,
+      enum: ['scholarship', 'internship', 'job', 'grant', 'fellowship', 'other'],
+    },
+    organisation: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Organising body or sponsor name if stated, otherwise null.',
+    },
+    deadline: {
+      type: Type.OBJECT,
+      properties: {
+        date: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Deadline date in YYYY-MM-DD copied/resolved from input, or null if rolling/none/unknown.',
+        },
+        time: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Deadline time in 24h HH:mm ONLY if explicitly given in the input, otherwise null.',
+        },
+        timezone: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'IANA timezone ONLY if explicitly stated in the input (e.g. Africa/Lagos, UTC), otherwise null.',
+        },
+        sourceText: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Exact phrase or sentence from the input where the deadline came from.',
+        },
+        confidence: {
+          type: Type.STRING,
+          enum: ['high', 'low', 'none'],
+        },
+        reason: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Short plain-English explanation of how the deadline was read or why confidence is low/none.',
+        },
+      },
+      required: ['confidence'],
+    },
+    opensOn: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Opening date if mentioned, otherwise null.',
+    },
+    otherDates: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING },
+          date: { type: Type.STRING },
+        },
+        required: ['label', 'date'],
+      },
+    },
+    benefits: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Concise list of benefits/awards (tuition, stipend, mentorship, salary).',
+    },
+    requirements: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Concise list of eligibility requirements (nationality, level, CGPA, degree).',
+    },
+    applicationUrl: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Application URL copied from input if present, otherwise null.',
+    },
+    missing: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Names of important missing details (e.g. deadline, deadline_time, applicationUrl, benefits).',
+    },
+  },
+  required: [
+    'isOpportunity',
+    'title',
+    'category',
+    'deadline',
+    'otherDates',
+    'benefits',
+    'requirements',
+    'missing',
+  ],
+};
+
+async function verifyFirebaseUserId(idToken: string): Promise<string | null> {
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.apiKey) return null;
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { users?: Array<{ localId?: string }> };
+    return data.users?.[0]?.localId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeExtractionLogViaRest(params: {
+  idToken: string;
+  userId: string;
+  inputType: SourceType;
+  model: string;
+  rawResponse: string;
+  error: string | null;
+}): Promise<boolean> {
+  const cfg = getFirebaseConfig();
+  if (!cfg) return false;
+  const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const docPath = `projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents/extractionLogs/${logId}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents:commit`;
+
+  const fields: Record<string, unknown> = {
+    userId: { stringValue: params.userId },
+    inputType: { stringValue: params.inputType },
+    model: { stringValue: params.model.slice(0, 100) },
+    rawResponse: { stringValue: params.rawResponse.slice(0, 19000) },
+    error: params.error ? { stringValue: params.error.slice(0, 1900) } : { nullValue: null },
+  };
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.idToken}`,
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docPath,
+              fields,
+            },
+            updateTransforms: [
+              {
+                fieldPath: 'createdAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface ExtractRequestBody {
+  inputType: SourceType;
+  text?: string;
+  url?: string;
+  images?: Array<{ mimeType: string; data: string }>;
+  todayDate?: string;
+  userTimezone?: string;
+}
+
+export async function handleExtractRequest(
+  body: ExtractRequestBody,
+  authHeader?: string
+): Promise<{ status: number; payload: ExtractApiResponse }> {
+  const inputType: SourceType =
+    body.inputType === 'link' || body.inputType === 'screenshot' ? body.inputType : 'text';
+  const userTimezone = resolveValidTimezone(body.userTimezone, 'Africa/Lagos');
+  const todayDate =
+    body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate)
+      ? body.todayDate
+      : DateTime.now().setZone(userTimezone).toISODate() || '2026-12-14';
+
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
+
+  let textContent = (body.text || '').trim();
+  const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+
+  if (inputType === 'link') {
+    const urlStr = (body.url || '').trim();
+    if (!urlStr) {
+      return {
+        status: 400,
+        payload: { ok: false, fallbackToText: true, message: 'Please enter a link to read.' },
+      };
+    }
+    const fetched = await fetchLinkText(urlStr);
+    if (!fetched.ok || !fetched.text) {
+      if (bearerToken && verifiedUid) {
+        await writeExtractionLogViaRest({
+          idToken: bearerToken,
+          userId: verifiedUid,
+          inputType,
+          model: GEMINI_MODEL,
+          rawResponse: '',
+          error: fetched.error || 'Link fetch failed or too short.',
+        });
+      }
+      return {
+        status: 200,
+        payload: {
+          ok: false,
+          fallbackToText: true,
+          message:
+            "We couldn't read enough text from that link. Please copy the post and paste it in the Text tab.",
+          model: GEMINI_MODEL,
+          rawResponse: '',
+        },
+      };
+    }
+    textContent = `Source URL: ${urlStr}\n\n${fetched.text}`;
+  }
+
+  if (inputType === 'text' && textContent.length < 15) {
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        message: 'Paste a longer message or post so we can read the details.',
+      },
+    };
+  }
+
+  if (inputType === 'screenshot') {
+    if (images.length === 0) {
+      return {
+        status: 400,
+        payload: {
+          ok: false,
+          message: 'Add at least 1 screenshot image (up to 3) before reading.',
+          error: 'No screenshot images attached',
+          model: GEMINI_MODEL,
+        },
+      };
+    }
+
+    const totalBase64Bytes = images.reduce(
+      (sum, img) => sum + (typeof img?.data === 'string' ? img.data.length : 0),
+      0
+    );
+    if (totalBase64Bytes > 10 * 1024 * 1024) {
+      const errMsg = 'Total screenshot payload exceeds 10 MB limit';
+      let loggedByServer = false;
+      if (bearerToken && verifiedUid) {
+        loggedByServer = await writeExtractionLogViaRest({
+          idToken: bearerToken,
+          userId: verifiedUid,
+          inputType,
+          model: GEMINI_MODEL,
+          rawResponse: '',
+          error: errMsg,
+        });
+      }
+      return {
+        status: 413,
+        payload: {
+          ok: false,
+          message: 'Your screenshots are too large (over 10 MB). Remove one or try smaller images.',
+          error: errMsg,
+          model: GEMINI_MODEL,
+          loggedByServer,
+        },
+      };
+    }
+  }
+
+  if (!process.env.GEMINI_API_KEY) {
+    const errMsg = 'GEMINI_API_KEY is not configured on the server.';
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse: '',
+        error: errMsg,
+      });
+    }
+    return {
+      status: 500,
+      payload: {
+        ok: false,
+        message: 'Gemini API key is not configured on the server.',
+        error: errMsg,
+        model: GEMINI_MODEL,
+        loggedByServer,
+      },
+    };
+  }
+
+  const systemInstruction = [
+    'You extract structured student opportunity details (scholarships, internships, jobs, grants, fellowships) from WhatsApp posts, web pages, or screenshots.',
+    `Today's date is ${todayDate} in user timezone ${userTimezone}.`,
+    'CRITICAL RULES:',
+    '1. Copy dates ONLY from the input and NEVER invent anything. If a field is not stated in the input, use null and list the missing field name in missing[].',
+    '2. The deadline is strictly the LAST day to apply. Opening dates go in opensOn, and interview/results dates go in otherDates[] (do not repeat opensOn inside otherDates[]) — NEVER put an opening date as the deadline.',
+    '3. Set deadline.confidence to "low" if: the deadline is an extension, the year is missing, the time of day is missing, or the date is relative (e.g. "this Friday", "next week"). Put a short, plain-English explanation in deadline.reason (for example: "The post gives a date but no time, so we used the end of the day.").',
+    '4. If the opportunity is rolling or has no deadline stated, set deadline.date = null, deadline.time = null, and deadline.confidence = "none".',
+    '5. If the input is NOT an opportunity (e.g. random chat, meme, receipt, news unrelated to applying), set isOpportunity = false.',
+    '6. Format title in natural Title Case (no ALL CAPS shouting, no markdown asterisks, no emojis). Keep benefits and requirements concise and faithful to the input.',
+  ].join('\n');
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  for (const img of images) {
+    if (img?.data && img?.mimeType) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data,
+        },
+      });
+    }
+  }
+  if (inputType === 'screenshot' && parts.length === 0) {
+    const errMsg = 'Could not read the uploaded image data.';
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse: '',
+        error: errMsg,
+      });
+    }
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        message: 'Could not read the image. Try selecting a PNG, JPG, or WebP screenshot again.',
+        error: errMsg,
+        model: GEMINI_MODEL,
+        loggedByServer,
+      },
+    };
+  }
+  parts.push({
+    text: textContent
+      ? `Extract the opportunity details from this input:\n\n${textContent}`
+      : 'Extract the opportunity details from the attached screenshot(s).',
+  });
+
+  let rawResponse = '';
+  let extractionError: string | null = null;
+
+  try {
+    const ai = getAiClient();
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: { parts },
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: extractionResponseSchema,
+      },
+    });
+
+    rawResponse = (response.text ?? '').trim();
+    const parsed = JSON.parse(rawResponse) as ExtractionResult;
+
+    const validCategories: OpportunityCategory[] = [
+      'scholarship',
+      'internship',
+      'job',
+      'grant',
+      'fellowship',
+      'other',
+    ];
+    const normalizedCategory: OpportunityCategory = validCategories.includes(parsed.category)
+      ? parsed.category
+      : 'other';
+
+    const dl = parsed.deadline || {
+      date: null,
+      time: null,
+      timezone: null,
+      sourceText: null,
+      confidence: 'none',
+      reason: null,
+    };
+
+    const built = buildDeadlineUtcIso({
+      date: dl.date,
+      time: dl.time,
+      timezone: dl.timezone,
+      userTimezone,
+    });
+
+    // Enforce confidence rules server-side as a strict safeguard
+    let finalConfidence = dl.confidence || 'none';
+    let finalReason = dl.reason || null;
+    if (!built.deadlineAtIso) {
+      finalConfidence = 'none';
+      if (!finalReason) {
+        finalReason = 'No closing date was found in the post.';
+      }
+    } else if (built.defaultedTime && finalConfidence === 'high') {
+      finalConfidence = 'low';
+      if (!finalReason) {
+        finalReason = 'The post gives a date but no time, so we used the end of the day.';
+      }
+    }
+
+    const normalized: ExtractionResult = {
+      isOpportunity: Boolean(parsed.isOpportunity),
+      title: (parsed.title || 'Untitled opportunity').trim().slice(0, 200),
+      category: normalizedCategory,
+      organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
+      deadline: {
+        date: dl.date || null,
+        time: dl.time || null,
+        timezone: dl.timezone || null,
+        sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
+        confidence: finalConfidence,
+        reason: finalReason,
+      },
+      opensOn: parsed.opensOn || null,
+      otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
+      benefits: Array.isArray(parsed.benefits)
+        ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10)
+        : [],
+      requirements: Array.isArray(parsed.requirements)
+        ? parsed.requirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 20)
+        : [],
+      applicationUrl:
+        parsed.applicationUrl || (inputType === 'link' && body.url ? body.url.trim() : null),
+      missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : [],
+    };
+
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse,
+        error: null,
+      });
+    }
+
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        extraction: normalized,
+        deadlineAtIso: built.deadlineAtIso,
+        resolvedTimezone: built.resolvedTimezone,
+        defaultedTime: built.defaultedTime,
+        model: GEMINI_MODEL,
+        rawResponse: rawResponse.slice(0, 19000),
+        loggedByServer,
+      },
+    };
+  } catch (err) {
+    const classified = classifyExtractionError(err);
+    extractionError = classified.logError;
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse,
+        error: extractionError,
+      });
+    }
+    return {
+      status: classified.status,
+      payload: {
+        ok: false,
+        message: classified.userMessage,
+        error: extractionError,
+        model: GEMINI_MODEL,
+        rawResponse: rawResponse.slice(0, 19000),
+        loggedByServer,
+      },
+    };
+  }
+}

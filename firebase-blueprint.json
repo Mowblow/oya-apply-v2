@@ -1,0 +1,120 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student user profile, onboarding state, reminder settings, and optional academic details for eligibility matching.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "firstName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 200 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "remindersEnabled": { "type": "boolean" },
+        "onboarded": { "type": "boolean" },
+        "nationality": { "type": "string", "maxLength": 80 },
+        "countryOfResidence": { "type": "string", "maxLength": 80 },
+        "educationLevel": { "type": "string", "maxLength": 80 },
+        "institution": { "type": "string", "maxLength": 160 },
+        "course": { "type": "string", "maxLength": 160 },
+        "level": { "type": "string", "maxLength": 40 },
+        "cgpa": { "type": "string", "maxLength": 20 },
+        "cgpaScale": { "type": "string", "maxLength": 10 },
+        "graduationYear": { "type": "string", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fullName", "email", "timezone", "remindersEnabled", "createdAt", "updatedAt"]
+    },
+    "Opportunity": {
+      "title": "Opportunity",
+      "description": "A saved scholarship, internship, job, grant, or fellowship opportunity with extracted deadline and details.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "category": { "type": "string", "enum": ["scholarship", "internship", "job", "grant", "fellowship", "other"] },
+        "organisation": { "type": "string", "maxLength": 200 },
+        "deadlineAt": { "type": "string", "format": "date-time" },
+        "deadlineSourceText": { "type": "string", "maxLength": 500 },
+        "deadlineConfidence": { "type": "string", "enum": ["high", "low", "none"] },
+        "opensAt": { "type": "string", "maxLength": 60 },
+        "benefits": { "type": "string", "maxLength": 2000 },
+        "requirements": { "type": "array" },
+        "completedRequirements": { "type": "array" },
+        "applicationUrl": { "type": "string", "maxLength": 1000 },
+        "sourceType": { "type": "string", "enum": ["text", "link", "screenshot"] },
+        "rawInput": { "type": "string", "maxLength": 15000 },
+        "status": { "type": "string", "enum": ["saved", "applied", "closed"] },
+        "appliedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "title",
+        "category",
+        "organisation",
+        "deadlineSourceText",
+        "deadlineConfidence",
+        "benefits",
+        "requirements",
+        "applicationUrl",
+        "sourceType",
+        "rawInput",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Scheduled reminder document keyed by opportunityId + '_' + kind.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "opportunityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["next_day", "halfway", "7d", "2d", "day_of"] },
+        "sendAt": { "type": "string", "format": "date-time" },
+        "sentAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "actionToken": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "opportunityId", "kind", "sendAt", "actionToken", "createdAt", "updatedAt"]
+    },
+    "ExtractionLog": {
+      "title": "ExtractionLog",
+      "description": "Audit log of Gemini extraction requests and responses.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "inputType": { "type": "string", "enum": ["text", "link", "screenshot"] },
+        "model": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "rawResponse": { "type": "string", "maxLength": 20000 },
+        "error": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "inputType", "model", "rawResponse", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and academic preferences, readable and writable only by the owning user."
+    },
+    "/opportunities/{opportunityId}": {
+      "schema": { "$ref": "#/entities/Opportunity" },
+      "description": "Opportunities saved by the user, readable and writable only where userId == request.auth.uid."
+    },
+    "/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/Reminder" },
+      "description": "Deduplicated reminders for an opportunity, ID forced to opportunityId + '_' + kind."
+    },
+    "/extractionLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ExtractionLog" },
+      "description": "Extraction log records scoped strictly to the owning user."
+    }
+  }
+}
