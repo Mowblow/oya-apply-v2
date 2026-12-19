@@ -8,8 +8,9 @@ import type {
 
 export type AiProvider = 'groq' | 'gemini';
 
-export const GROQ_TEXT_MODEL = 'llama-3.3-70b-versatile';
-export const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
+export const GROQ_TEXT_MODEL_DEFAULT = 'openai/gpt-oss-120b';
+export const GROQ_TEXT_MODEL_FALLBACK = 'openai/gpt-oss-20b';
+export const GROQ_TEXT_MODEL = GROQ_TEXT_MODEL_DEFAULT;
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 
 const VALID_CATEGORIES: readonly OpportunityCategory[] = [
@@ -29,8 +30,75 @@ export function resolveAiProvider(raw?: string | null): AiProvider {
   return 'groq';
 }
 
-export function getGroqModelForInput(inputType: SourceType): string {
-  return inputType === 'screenshot' ? GROQ_VISION_MODEL : GROQ_TEXT_MODEL;
+export function resolvePreferredProviderForInput(
+  inputType: SourceType,
+  rawEnvProvider?: string | null
+): AiProvider {
+  if (inputType === 'screenshot') return 'gemini';
+  return resolveAiProvider(rawEnvProvider);
+}
+
+export function resolveGroqTextModel(raw?: string | null): string {
+  const trimmed = (raw || '').trim();
+  return trimmed || GROQ_TEXT_MODEL_DEFAULT;
+}
+
+export function getGroqTextModelFallback(primaryModel: string): string | undefined {
+  return primaryModel === GROQ_TEXT_MODEL_FALLBACK ? undefined : GROQ_TEXT_MODEL_FALLBACK;
+}
+
+export function getGroqModelForInput(_inputType: SourceType, configuredModel?: string | null): string {
+  return resolveGroqTextModel(configuredModel);
+}
+
+export function isModelAccessError(err: unknown): boolean {
+  const status =
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : null;
+  const msg = (
+    err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  ).toLowerCase();
+
+  if (status === 404) return true;
+  if (
+    msg.includes('model_not_found') ||
+    msg.includes('does not exist') ||
+    msg.includes('do not have access') ||
+    msg.includes('not have access') ||
+    msg.includes('no access to model') ||
+    msg.includes('decommissioned') ||
+    msg.includes('model is not supported')
+  ) {
+    return true;
+  }
+  if (status === 403 && (msg.includes('model') || msg.includes('access'))) {
+    return true;
+  }
+  return false;
+}
+
+export function isJsonModeUnsupportedError(err: unknown): boolean {
+  const msg = (
+    err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  ).toLowerCase();
+  if (
+    msg.includes('response_format') ||
+    msg.includes('json_object') ||
+    msg.includes('json_validate_failed')
+  ) {
+    return true;
+  }
+  if (
+    msg.includes('json mode') &&
+    (msg.includes('not supported') || msg.includes('unsupported') || msg.includes('does not support'))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function formatExtractionLogModel(provider: AiProvider, model: string): string {
@@ -74,13 +142,27 @@ export function parseAndValidateExtractionJson(rawText: string): ValidationResul
   }
 
   let parsed: unknown;
+  const unfenced = stripJsonCodeFence(rawText);
   try {
-    parsed = JSON.parse(stripJsonCodeFence(rawText));
+    parsed = JSON.parse(unfenced);
   } catch (err) {
-    return {
-      ok: false,
-      error: `Response is not valid JSON: ${err instanceof Error ? err.message : 'parse error'}`,
-    };
+    const firstBrace = unfenced.indexOf('{');
+    const lastBrace = unfenced.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(unfenced.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return {
+          ok: false,
+          error: `Response is not valid JSON: ${err instanceof Error ? err.message : 'parse error'}`,
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        error: `Response is not valid JSON: ${err instanceof Error ? err.message : 'parse error'}`,
+      };
+    }
   }
 
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -225,6 +307,7 @@ export async function executeExtractionWithFallback(params: {
   hasGroqKey: boolean;
   hasGeminiKey: boolean;
   groqModel: string;
+  groqFallbackModel?: string;
   geminiModel: string;
   callProvider: (
     provider: AiProvider,
@@ -246,6 +329,7 @@ export async function executeExtractionWithFallback(params: {
     hasGroqKey,
     hasGeminiKey,
     groqModel,
+    groqFallbackModel,
     geminiModel,
     callProvider,
     onAttempt,
@@ -364,11 +448,22 @@ export async function executeExtractionWithFallback(params: {
     const groqResult = await attemptProvider('groq', groqModel, false);
     if (groqResult.ok) return groqResult;
 
+    let finalGroqResult: OrchestratedExtractionResult = groqResult;
+    if (
+      groqResult.kind === 'provider_error' &&
+      groqFallbackModel &&
+      groqFallbackModel !== groqModel &&
+      isModelAccessError(groqResult.error)
+    ) {
+      finalGroqResult = await attemptProvider('groq', groqFallbackModel, true);
+      if (finalGroqResult.ok) return finalGroqResult;
+    }
+
     if (hasGeminiKey) {
       return attemptProvider('gemini', geminiModel, true);
     }
 
-    return groqResult;
+    return finalGroqResult;
   }
 
   // preferredProvider === 'gemini'

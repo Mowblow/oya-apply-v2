@@ -611,8 +611,8 @@ function classifyExtractionError(err) {
 }
 
 // server/extractValidation.ts
-var GROQ_TEXT_MODEL = "llama-3.3-70b-versatile";
-var GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
+var GROQ_TEXT_MODEL_DEFAULT = "openai/gpt-oss-120b";
+var GROQ_TEXT_MODEL_FALLBACK = "openai/gpt-oss-20b";
 var GEMINI_MODEL = "gemini-4-hydrogen";
 var VALID_CATEGORIES = [
   "scholarship",
@@ -628,8 +628,38 @@ function resolveAiProvider(raw) {
   if (normalized === "gemini") return "gemini";
   return "groq";
 }
-function getGroqModelForInput(inputType) {
-  return inputType === "screenshot" ? GROQ_VISION_MODEL : GROQ_TEXT_MODEL;
+function resolvePreferredProviderForInput(inputType, rawEnvProvider) {
+  if (inputType === "screenshot") return "gemini";
+  return resolveAiProvider(rawEnvProvider);
+}
+function resolveGroqTextModel(raw) {
+  const trimmed = (raw || "").trim();
+  return trimmed || GROQ_TEXT_MODEL_DEFAULT;
+}
+function getGroqTextModelFallback(primaryModel) {
+  return primaryModel === GROQ_TEXT_MODEL_FALLBACK ? void 0 : GROQ_TEXT_MODEL_FALLBACK;
+}
+function isModelAccessError(err) {
+  const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : null;
+  const msg = (err instanceof Error ? err.message : typeof err === "string" ? err : "").toLowerCase();
+  if (status === 404) return true;
+  if (msg.includes("model_not_found") || msg.includes("does not exist") || msg.includes("do not have access") || msg.includes("not have access") || msg.includes("no access to model") || msg.includes("decommissioned") || msg.includes("model is not supported")) {
+    return true;
+  }
+  if (status === 403 && (msg.includes("model") || msg.includes("access"))) {
+    return true;
+  }
+  return false;
+}
+function isJsonModeUnsupportedError(err) {
+  const msg = (err instanceof Error ? err.message : typeof err === "string" ? err : "").toLowerCase();
+  if (msg.includes("response_format") || msg.includes("json_object") || msg.includes("json_validate_failed")) {
+    return true;
+  }
+  if (msg.includes("json mode") && (msg.includes("not supported") || msg.includes("unsupported") || msg.includes("does not support"))) {
+    return true;
+  }
+  return false;
 }
 function formatExtractionLogModel(provider, model) {
   return `${provider}:${model}`.slice(0, 100);
@@ -655,13 +685,27 @@ function parseAndValidateExtractionJson(rawText) {
     return { ok: false, error: "Model returned an empty response." };
   }
   let parsed;
+  const unfenced = stripJsonCodeFence(rawText);
   try {
-    parsed = JSON.parse(stripJsonCodeFence(rawText));
+    parsed = JSON.parse(unfenced);
   } catch (err) {
-    return {
-      ok: false,
-      error: `Response is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`
-    };
+    const firstBrace = unfenced.indexOf("{");
+    const lastBrace = unfenced.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(unfenced.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return {
+          ok: false,
+          error: `Response is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        error: `Response is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`
+      };
+    }
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return { ok: false, error: "Response must be a JSON object." };
@@ -769,6 +813,7 @@ async function executeExtractionWithFallback(params) {
     hasGroqKey,
     hasGeminiKey,
     groqModel,
+    groqFallbackModel,
     geminiModel,
     callProvider,
     onAttempt
@@ -867,10 +912,15 @@ async function executeExtractionWithFallback(params) {
     }
     const groqResult = await attemptProvider("groq", groqModel, false);
     if (groqResult.ok) return groqResult;
+    let finalGroqResult = groqResult;
+    if (groqResult.kind === "provider_error" && groqFallbackModel && groqFallbackModel !== groqModel && isModelAccessError(groqResult.error)) {
+      finalGroqResult = await attemptProvider("groq", groqFallbackModel, true);
+      if (finalGroqResult.ok) return finalGroqResult;
+    }
     if (hasGeminiKey) {
       return attemptProvider("gemini", geminiModel, true);
     }
-    return groqResult;
+    return finalGroqResult;
   }
   if (!hasGeminiKey) {
     return {
@@ -1186,10 +1236,11 @@ async function handleExtractRequest(body, authHeader) {
   const todayDate = body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate) ? body.todayDate : DateTime2.now().setZone(userTimezone).toISODate() || "2026-12-14";
   const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
   const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
-  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const preferredProvider = resolvePreferredProviderForInput(inputType, process.env.AI_PROVIDER);
   const groqApiKey = (process.env.GROQ_API_KEY || "").trim();
   const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const groqModel = getGroqModelForInput(inputType);
+  const groqModel = resolveGroqTextModel(process.env.GROQ_TEXT_MODEL);
+  const groqFallbackModel = getGroqTextModelFallback(groqModel);
   const initialProvider = preferredProvider === "groq" && !groqApiKey && geminiApiKey ? "gemini" : preferredProvider;
   const initialModel = initialProvider === "groq" ? groqModel : GEMINI_MODEL;
   const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
@@ -1336,7 +1387,7 @@ ${fetched.text}`;
     };
   }
   if (preferredProvider === "gemini" && !geminiApiKey) {
-    const errMsg = "GEMINI_API_KEY is not configured on the server.";
+    const errMsg = inputType === "screenshot" ? "GEMINI_API_KEY is not configured on the server (required for screenshot reading)." : "GEMINI_API_KEY is not configured on the server.";
     logExtractionEvent({
       event: "missing_key",
       inputType,
@@ -1361,7 +1412,7 @@ ${fetched.text}`;
       status: 500,
       payload: {
         ok: false,
-        message: "GEMINI_API_KEY is not configured on the server.",
+        message: errMsg,
         error: errMsg,
         provider: "gemini",
         model: formatExtractionLogModel("gemini", GEMINI_MODEL),
@@ -1428,52 +1479,57 @@ ${fetched.text}`;
 ${textContent}` : "Extract the opportunity details from the attached screenshot(s)."
   });
   const callGroq = async (model, correctionHint) => {
-    const userPrompt = textContent ? `Extract the opportunity details from this input:
+    const userPrompt = `Extract the opportunity details from this input:
 
-${textContent}` : "Extract the opportunity details from the attached screenshot(s).";
-    const userContent = inputType === "screenshot" ? [
-      { type: "text", text: userPrompt },
-      ...images.filter((img) => img?.data && img?.mimeType).map((img) => ({
-        type: "image_url",
-        image_url: {
-          url: `data:${img.mimeType};base64,${img.data}`
-        }
-      }))
-    ] : userPrompt;
-    const messages = [
-      { role: "system", content: `${systemInstruction}
+${textContent}`;
+    const sendGroqRequest = async (useJsonMode) => {
+      const systemContent = useJsonMode ? `${systemInstruction}
 
-${GROQ_SCHEMA_GUIDE}` },
-      { role: "user", content: userContent }
-    ];
-    if (correctionHint) {
-      messages.push({ role: "user", content: correctionHint });
-    }
-    const requestBody = {
-      model,
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages
+${GROQ_SCHEMA_GUIDE}` : `${systemInstruction}
+
+${GROQ_SCHEMA_GUIDE}
+
+IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no commentary, and no surrounding text.`;
+      const messages = [
+        { role: "system", content: systemContent },
+        { role: "user", content: userPrompt }
+      ];
+      if (correctionHint) {
+        messages.push({ role: "user", content: correctionHint });
+      }
+      const requestBody = {
+        model,
+        temperature: 0,
+        messages
+      };
+      if (useJsonMode) {
+        requestBody.response_format = { type: "json_object" };
+      }
+      const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${groqApiKey}`
+        },
+        body: JSON.stringify(requestBody)
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      return String(data?.choices?.[0]?.message?.content ?? "").trim();
     };
-    if (inputType === "screenshot" && model.startsWith("qwen/")) {
-      requestBody.reasoning_effort = "none";
-    }
-    const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${groqApiKey}`
-      },
-      body: JSON.stringify(requestBody)
-    });
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
-      const err = new Error(msg);
-      err.status = res.status;
+    try {
+      return await sendGroqRequest(true);
+    } catch (err) {
+      if (isJsonModeUnsupportedError(err)) {
+        return sendGroqRequest(false);
+      }
       throw err;
     }
-    return String(data?.choices?.[0]?.message?.content ?? "").trim();
   };
   const callGemini = async (model, correctionHint) => {
     const ai = getAiClient(geminiApiKey);
@@ -1494,6 +1550,7 @@ ${GROQ_SCHEMA_GUIDE}` },
     hasGroqKey: Boolean(groqApiKey),
     hasGeminiKey: Boolean(geminiApiKey),
     groqModel,
+    groqFallbackModel,
     geminiModel: GEMINI_MODEL,
     callProvider: (provider, model, correctionHint) => provider === "groq" ? callGroq(model, correctionHint) : callGemini(model, correctionHint),
     onAttempt: (info) => logExtractionEvent({

@@ -12,8 +12,10 @@ import {
   executeExtractionWithFallback,
   formatExtractionLogModel,
   GEMINI_MODEL,
-  getGroqModelForInput,
-  resolveAiProvider,
+  getGroqTextModelFallback,
+  isJsonModeUnsupportedError,
+  resolveGroqTextModel,
+  resolvePreferredProviderForInput,
   type AiProvider,
 } from './extractValidation.ts';
 import type {
@@ -415,10 +417,11 @@ export async function handleExtractRequest(
     authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
 
-  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const preferredProvider = resolvePreferredProviderForInput(inputType, process.env.AI_PROVIDER);
   const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
   const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const groqModel = getGroqModelForInput(inputType);
+  const groqModel = resolveGroqTextModel(process.env.GROQ_TEXT_MODEL);
+  const groqFallbackModel = getGroqTextModelFallback(groqModel);
   const initialProvider: AiProvider =
     preferredProvider === 'groq' && !groqApiKey && geminiApiKey ? 'gemini' : preferredProvider;
   const initialModel = initialProvider === 'groq' ? groqModel : GEMINI_MODEL;
@@ -572,7 +575,10 @@ export async function handleExtractRequest(
   }
 
   if (preferredProvider === 'gemini' && !geminiApiKey) {
-    const errMsg = 'GEMINI_API_KEY is not configured on the server.';
+    const errMsg =
+      inputType === 'screenshot'
+        ? 'GEMINI_API_KEY is not configured on the server (required for screenshot reading).'
+        : 'GEMINI_API_KEY is not configured on the server.';
     logExtractionEvent({
       event: 'missing_key',
       inputType,
@@ -597,7 +603,7 @@ export async function handleExtractRequest(
       status: 500,
       payload: {
         ok: false,
-        message: 'GEMINI_API_KEY is not configured on the server.',
+        message: errMsg,
         error: errMsg,
         provider: 'gemini',
         model: formatExtractionLogModel('gemini', GEMINI_MODEL),
@@ -667,65 +673,62 @@ export async function handleExtractRequest(
   });
 
   const callGroq = async (model: string, correctionHint?: string): Promise<string> => {
-    const userPrompt = textContent
-      ? `Extract the opportunity details from this input:\n\n${textContent}`
-      : 'Extract the opportunity details from the attached screenshot(s).';
+    const userPrompt = `Extract the opportunity details from this input:\n\n${textContent}`;
 
-    const userContent =
-      inputType === 'screenshot'
-        ? [
-            { type: 'text', text: userPrompt },
-            ...images
-              .filter((img) => img?.data && img?.mimeType)
-              .map((img) => ({
-                type: 'image_url',
-                image_url: {
-                  url: `data:${img.mimeType};base64,${img.data}`,
-                },
-              })),
-          ]
-        : userPrompt;
+    const sendGroqRequest = async (useJsonMode: boolean): Promise<string> => {
+      const systemContent = useJsonMode
+        ? `${systemInstruction}\n\n${GROQ_SCHEMA_GUIDE}`
+        : `${systemInstruction}\n\n${GROQ_SCHEMA_GUIDE}\n\nIMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no commentary, and no surrounding text.`;
 
-    const messages: Array<{ role: string; content: unknown }> = [
-      { role: 'system', content: `${systemInstruction}\n\n${GROQ_SCHEMA_GUIDE}` },
-      { role: 'user', content: userContent },
-    ];
-    if (correctionHint) {
-      messages.push({ role: 'user', content: correctionHint });
-    }
+      const messages: Array<{ role: string; content: string }> = [
+        { role: 'system', content: systemContent },
+        { role: 'user', content: userPrompt },
+      ];
+      if (correctionHint) {
+        messages.push({ role: 'user', content: correctionHint });
+      }
 
-    const requestBody: Record<string, unknown> = {
-      model,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages,
+      const requestBody: Record<string, unknown> = {
+        model,
+        temperature: 0,
+        messages,
+      };
+      if (useJsonMode) {
+        requestBody.response_format = { type: 'json_object' };
+      }
+
+      const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${groqApiKey}`,
+        },
+        body: JSON.stringify(requestBody),
+      });
+
+      const data = (await res.json().catch(() => null)) as {
+        choices?: Array<{ message?: { content?: string | null } }>;
+        error?: { message?: string };
+      } | null;
+
+      if (!res.ok) {
+        const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
+        const err = new Error(msg) as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+
+      return String(data?.choices?.[0]?.message?.content ?? '').trim();
     };
-    if (inputType === 'screenshot' && model.startsWith('qwen/')) {
-      requestBody.reasoning_effort = 'none';
-    }
 
-    const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${groqApiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    const data = (await res.json().catch(() => null)) as {
-      choices?: Array<{ message?: { content?: string | null } }>;
-      error?: { message?: string };
-    } | null;
-
-    if (!res.ok) {
-      const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
-      const err = new Error(msg) as Error & { status?: number };
-      err.status = res.status;
+    try {
+      return await sendGroqRequest(true);
+    } catch (err) {
+      if (isJsonModeUnsupportedError(err)) {
+        return sendGroqRequest(false);
+      }
       throw err;
     }
-
-    return String(data?.choices?.[0]?.message?.content ?? '').trim();
   };
 
   const callGemini = async (model: string, correctionHint?: string): Promise<string> => {
@@ -748,6 +751,7 @@ export async function handleExtractRequest(
     hasGroqKey: Boolean(groqApiKey),
     hasGeminiKey: Boolean(geminiApiKey),
     groqModel,
+    groqFallbackModel,
     geminiModel: GEMINI_MODEL,
     callProvider: (provider, model, correctionHint) =>
       provider === 'groq'
