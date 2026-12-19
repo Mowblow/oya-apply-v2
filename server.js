@@ -1,0 +1,2676 @@
+// server.ts
+import "dotenv/config";
+import express from "express";
+import path3 from "node:path";
+
+// server/authVerify.ts
+import fs from "node:fs";
+import path from "node:path";
+var cachedFbConfig = null;
+function getFirebaseConfig() {
+  if (cachedFbConfig) return cachedFbConfig;
+  try {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), "firebase-applet-config.json"), "utf8");
+    cachedFbConfig = JSON.parse(raw);
+    return cachedFbConfig;
+  } catch {
+    return null;
+  }
+}
+async function verifyFirebaseUser(idToken) {
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.apiKey || !idToken) return null;
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken })
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const u = data.users?.[0];
+    if (!u?.localId) return null;
+    return {
+      uid: u.localId,
+      email: u.email ?? null,
+      emailVerified: Boolean(u.emailVerified),
+      displayName: u.displayName ?? null
+    };
+  } catch {
+    return null;
+  }
+}
+function extractBearerToken(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
+// server/extract.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { GoogleGenAI, Type } from "@google/genai";
+import { DateTime as DateTime2 } from "luxon";
+
+// src/lib/deadline.ts
+import { DateTime } from "luxon";
+function resolveValidTimezone(tz, fallback = "Africa/Lagos") {
+  if (tz && tz.trim()) {
+    const candidate = tz.trim();
+    const dt = DateTime.now().setZone(candidate);
+    if (dt.isValid) return candidate;
+  }
+  const fb = DateTime.now().setZone(fallback);
+  if (fb.isValid) return fallback;
+  return "UTC";
+}
+function buildDeadlineUtcIso(input) {
+  const resolvedTimezone = resolveValidTimezone(input.timezone, resolveValidTimezone(input.userTimezone));
+  if (!input.date || !/^\d{4}-\d{2}-\d{2}$/.test(input.date.trim())) {
+    return {
+      deadlineAtIso: null,
+      resolvedTimezone,
+      defaultedTime: false
+    };
+  }
+  const dateStr = input.date.trim();
+  let timeStr = "23:59";
+  let defaultedTime = true;
+  if (input.time && /^\d{1,2}:\d{2}$/.test(input.time.trim())) {
+    const [hStr, mStr] = input.time.trim().split(":");
+    const h = Number(hStr);
+    const m = Number(mStr);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      timeStr = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+      defaultedTime = false;
+    }
+  }
+  const dt = DateTime.fromISO(`${dateStr}T${timeStr}:00`, { zone: resolvedTimezone });
+  if (!dt.isValid) {
+    return {
+      deadlineAtIso: null,
+      resolvedTimezone,
+      defaultedTime: false
+    };
+  }
+  return {
+    deadlineAtIso: dt.toUTC().toISO(),
+    resolvedTimezone,
+    defaultedTime
+  };
+}
+var KIND_PRIORITY = {
+  day_of: 5,
+  "2d": 4,
+  "7d": 3,
+  halfway: 2,
+  next_day: 1
+};
+var KIND_LABEL = {
+  next_day: "next morning",
+  halfway: "halfway",
+  "7d": "7-day",
+  "2d": "2-day",
+  day_of: "day-of"
+};
+function computeReminderSchedule(deadlineAtIso, userTimezone, nowIso) {
+  if (!deadlineAtIso) {
+    return {
+      upcoming: [],
+      passedLabels: [],
+      closesToday: false,
+      isClosed: false,
+      summaryText: "No reminders scheduled until a deadline is added."
+    };
+  }
+  const tz = resolveValidTimezone(userTimezone);
+  const deadlineDt = DateTime.fromISO(deadlineAtIso, { zone: "utc" }).setZone(tz);
+  const nowDt = nowIso ? DateTime.fromISO(nowIso, { zone: "utc" }).setZone(tz) : DateTime.now().setZone(tz);
+  if (!deadlineDt.isValid) {
+    return {
+      upcoming: [],
+      passedLabels: [],
+      closesToday: false,
+      isClosed: false,
+      summaryText: "Invalid deadline date."
+    };
+  }
+  if (deadlineDt <= nowDt) {
+    return {
+      upcoming: [],
+      passedLabels: [],
+      closesToday: false,
+      isClosed: true,
+      summaryText: "This deadline has already passed."
+    };
+  }
+  const nowDay = nowDt.startOf("day");
+  const deadlineDay = deadlineDt.startOf("day");
+  const daysAway = Math.round(deadlineDay.diff(nowDay, "days").days);
+  if (daysAway <= 0) {
+    return {
+      upcoming: [],
+      passedLabels: [],
+      closesToday: true,
+      isClosed: false,
+      summaryText: "Closing today \u2014 no reminder will be scheduled. Apply today before it closes."
+    };
+  }
+  const candidates = [];
+  if (daysAway < 3) {
+    candidates.push({ kind: "next_day", day: nowDay.plus({ days: 1 }) });
+    candidates.push({ kind: "day_of", day: deadlineDay });
+  } else if (daysAway <= 14) {
+    candidates.push({ kind: "next_day", day: nowDay.plus({ days: 1 }) });
+    candidates.push({ kind: "2d", day: deadlineDay.minus({ days: 2 }) });
+    candidates.push({ kind: "day_of", day: deadlineDay });
+  } else if (daysAway <= 45) {
+    candidates.push({ kind: "next_day", day: nowDay.plus({ days: 1 }) });
+    candidates.push({ kind: "7d", day: deadlineDay.minus({ days: 7 }) });
+    candidates.push({ kind: "2d", day: deadlineDay.minus({ days: 2 }) });
+    candidates.push({ kind: "day_of", day: deadlineDay });
+  } else {
+    candidates.push({ kind: "next_day", day: nowDay.plus({ days: 1 }) });
+    candidates.push({ kind: "halfway", day: nowDay.plus({ days: Math.floor(daysAway / 2) }) });
+    candidates.push({ kind: "7d", day: deadlineDay.minus({ days: 7 }) });
+    candidates.push({ kind: "2d", day: deadlineDay.minus({ days: 2 }) });
+    candidates.push({ kind: "day_of", day: deadlineDay });
+  }
+  const passedLabels = [];
+  const byLocalDate = /* @__PURE__ */ new Map();
+  for (const c of candidates) {
+    const sendDt = c.day.set({ hour: 9, minute: 0, second: 0, millisecond: 0 });
+    if (sendDt <= nowDt) {
+      passedLabels.push(KIND_LABEL[c.kind]);
+      continue;
+    }
+    if (sendDt >= deadlineDt) {
+      continue;
+    }
+    const localDate = sendDt.toISODate() || sendDt.toFormat("yyyy-MM-dd");
+    const existing = byLocalDate.get(localDate);
+    if (!existing || KIND_PRIORITY[c.kind] > KIND_PRIORITY[existing.kind]) {
+      byLocalDate.set(localDate, { kind: c.kind, sendDt });
+    }
+  }
+  const upcoming = Array.from(byLocalDate.entries()).sort((a, b) => a[1].sendDt.toMillis() - b[1].sendDt.toMillis()).slice(0, 5).map(([localDate, item]) => ({
+    kind: item.kind,
+    sendAtIso: item.sendDt.toUTC().toISO() || "",
+    localDate,
+    localLabel: item.sendDt.toFormat("ccc d MMM"),
+    passed: false
+  }));
+  if (upcoming.length === 0) {
+    return {
+      upcoming: [],
+      passedLabels,
+      closesToday: false,
+      isClosed: false,
+      summaryText: "This deadline closes before the next 9am reminder."
+    };
+  }
+  const dateList = upcoming.map((u) => u.localLabel);
+  const formattedDates = dateList.length === 1 ? dateList[0] : `${dateList.slice(0, -1).join(", ")} and ${dateList[dateList.length - 1]}`;
+  const timeNote = upcoming.length === 1 ? "at 9am" : upcoming.length === 2 ? "both at 9am" : "all at 9am";
+  return {
+    upcoming,
+    passedLabels,
+    closesToday: false,
+    isClosed: false,
+    summaryText: `By email on ${formattedDates}, ${timeNote}.`
+  };
+}
+function formatTimeLeftForSubject(deadlineAtIso, userTimezone, nowIso) {
+  if (!deadlineAtIso) return "soon";
+  const tz = resolveValidTimezone(userTimezone);
+  const deadlineDt = DateTime.fromISO(deadlineAtIso, { zone: "utc" }).setZone(tz);
+  const nowDt = nowIso ? DateTime.fromISO(nowIso, { zone: "utc" }).setZone(tz) : DateTime.now().setZone(tz);
+  if (!deadlineDt.isValid) return "soon";
+  const diffMs = deadlineDt.toMillis() - nowDt.toMillis();
+  if (diffMs <= 0) return "0 hours";
+  const diffHours = diffMs / (1e3 * 60 * 60);
+  if (diffHours < 24) {
+    const hrs = Math.max(1, Math.ceil(diffHours));
+    return `${hrs} ${hrs === 1 ? "hour" : "hours"}`;
+  }
+  const calendarDaysDiff = Math.floor(
+    deadlineDt.startOf("day").diff(nowDt.startOf("day"), "days").days
+  );
+  const floorDays = Math.max(1, Math.floor(diffHours / 24));
+  const days = calendarDaysDiff >= 1 ? Math.min(floorDays, calendarDaysDiff) : floorDays;
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+var MINUTE_MS = 60 * 1e3;
+var HOUR_MS = 60 * MINUTE_MS;
+var DAY_MS = 24 * HOUR_MS;
+var THREE_DAYS_MS = 3 * DAY_MS;
+var SEVEN_DAYS_MS = 7 * DAY_MS;
+function formatDeadlineFull(deadlineAtIso, userTimezone) {
+  if (!deadlineAtIso) return "No deadline set";
+  const tz = resolveValidTimezone(userTimezone);
+  const dt = DateTime.fromISO(deadlineAtIso, { zone: "utc" }).setZone(tz);
+  if (!dt.isValid) return "No deadline set";
+  const city = tz.includes("/") ? tz.split("/").pop()?.replace(/_/g, " ") : tz;
+  return `${dt.toFormat("ccc d MMM yyyy")}, ${dt.toFormat("h:mma").toLowerCase()} ${city} time`;
+}
+var MAX_ELIGIBILITY_RULES = 6;
+var SUBMISSION_ITEM_RE = /\b(cv|resume|curriculum vitae|transcript|passport|national id|nin\b|id card|valid id|student id|admission letter|acceptance letter|recommendation|reference letter|referee|photo|photograph|headshot|essay|personal statement|statement of purpose|sop\b|motivation letter|cover letter|research proposal|writing sample|portfolio|certificate|diploma|degree copy|birth certificate|application form|online form|fee\b|payment|receipt|interview|video|pitch deck|ielts|toefl|gre\b|gmat\b|english proficiency|proof of|copy of|letter of|word limit|words\b|pdf\b|doc\b|docx\b|submit|upload|attach|send a|prepare)\b/i;
+var ELIGIBILITY_RULE_RE = /\b(citizen|citizenship|nationality|national of|nigerian|nigeria|african|africa|latam|latin america|eastern europe|european|west africa|sub[- ]saharan|international student|resident|residing|living in|based in|located in|location:|undergraduate|postgraduate|graduate\b|masters?|m\.?sc|phd|doctoral|doctorate|secondary school|high school|final[- ]year|fresh graduate|\d00\s*level|\byear\s*[1-6]\b|cgpa|gpa|2:1|2:2|first class|second class|third class|honours|honors|grade|minimum score|age\b|years? old|under \d{2}|aged \d{2}|born (after|before|on)|no older than|female|women|male|gender|stem\b|degree in|field of|major in|enrolled in|years? of experience|\d+\+?\s*years?\b|open to|must be|applicants must|eligible|no prior)\b/i;
+var WORKING_HOURS_NOISE_RE = /\b(working hours|business hours|core hours|overlap\s+with|time\s*zone\s+overlap|hours\s+per\s+week|hours\/week|shift|flexible\s+hours|availability|work\s+(?:in|during)\s+(?:us|uk|eu|est|pst|cet|gmt|utc)\s+hours)\b/i;
+var SOFT_SKILL_NOISE_RE = /\b(strong communication|excellent communication|team player|self[- ]starter|detail[- ]oriented|problem[- ]solving|fast learner|passion for|ability to work independently|proactive|collaborative mindset)\b/i;
+var TECH_SKILL_WORD_RE = /\b(python|javascript|typescript|node\.?js|nodejs|react(?:\.js)?|next\.?js|vue(?:\.js)?|angular|svelte|rust|golang|\bgo\b|java\b|kotlin|swift|c\+\+|c#|php|ruby|rails|django|flask|fastapi|express(?:\.js)?|nest\.?js|laravel|spring\s*boot|sql|postgres(?:ql)?|mysql|mariadb|mongodb|redis|sqlite|firebase|supabase|dynamodb|graphql|rest\s*apis?|apis?|grpc|microservices|docker|kubernetes|k8s|terraform|aws|gcp|google cloud|azure|cloud\b|ci\/cd|git\b|github|gitlab|linux|html|css|tailwind|sass|webpack|vite|prisma|drizzle|sequelize|crm|salesforce|hubspot|zendesk|jira|notion|figma|power\s*bi|tableau|excel|spark|airflow|kafka|pandas|numpy|pytorch|tensorflow|machine learning|llm|ai tools|frameworks?|databases?|backend|frontend|full[- ]?stack|devops|testing|jest|playwright|cypress|unit test|oauth|jwt|stripe|webhooks?|saas|erp)\b/i;
+var PURE_ELIGIBILITY_WITHOUT_SKILL_RE = /\b(citizen|citizenship|nationality|national of|based in|located in|living in|residing in|resident|location:|latam|latin america|eastern europe|africa|nigeria|nigerian|europe|asia|undergraduate|postgraduate|graduate\b|masters?|m\.?sc|phd|doctoral|doctorate|secondary school|high school|\d00\s*level|\byear\s*[1-6]\b|final[- ]year|cgpa|gpa|2:1|2:2|first class|second class|third class|age\b|years? old|under \d{2}|aged \d{2}|born (after|before|on)|no older than|female|women|male|gender)\b/i;
+var EXPERIENCE_YEARS_RE = /\b(\d+\s*\+?\s*(?:[-–]\s*\d+\s*)?years?(?:\s+of)?(?:\s+[\w/-]+){0,3}\s+experience|years?\s+of\s+experience|minimum\s+\d+\s*\+?\s*years?)\b/i;
+var LOCATION_ONLY_REGION_RE = /^(?:location\s*:\s*)?(?:based in|located in|living in|residing in|residents? of|open to|from|candidates? in|applicants? in|must be in|citizens? of|nationals? of)?\s*(?:latam|latin america|africa|sub[- ]saharan africa|west africa|east africa|north africa|south africa|eastern europe|western europe|europe|eu|asia|southeast asia|south asia|middle east|mena|north america|south america|nigeria|ghana|kenya|rwanda|egypt|morocco|uk|united kingdom|us|usa|united states|canada|remote|emea|apac|global|worldwide)(?:\s*(?:,|\/|or|and)\s*(?:latam|latin america|africa|sub[- ]saharan africa|west africa|east africa|north africa|south africa|eastern europe|western europe|europe|eu|asia|southeast asia|south asia|middle east|mena|north america|south america|nigeria|ghana|kenya|rwanda|egypt|morocco|uk|united kingdom|us|usa|united states|canada|remote|emea|apac|global|worldwide))*$/i;
+var LOCATION_PREFIX_RE = /^(?:location\s*:\s*|based\s+in\s+|located\s+in\s+|living\s+in\s+|residing\s+in\s+|residents?\s+of\s+|must\s+be\s+(?:based|located|living|residing)\s+in\s+|open\s+to\s+(?:candidates|applicants|residents)\s+(?:in|from)\s+|from\s+|candidates?\s+in\s+|applicants?\s+in\s+)/i;
+var KNOWN_REGIONS_MAP = [
+  { pattern: /\b(latam|latin america)\b/i, canonical: "LATAM" },
+  { pattern: /\bsub[- ]saharan africa\b/i, canonical: "Sub-Saharan Africa" },
+  { pattern: /\bwest africa\b/i, canonical: "West Africa" },
+  { pattern: /\beast africa\b/i, canonical: "East Africa" },
+  { pattern: /\bnorth africa\b/i, canonical: "North Africa" },
+  { pattern: /\bsouth africa\b/i, canonical: "South Africa" },
+  { pattern: /\bafrica\b/i, canonical: "Africa" },
+  { pattern: /\beastern europe\b/i, canonical: "Eastern Europe" },
+  { pattern: /\bwestern europe\b/i, canonical: "Western Europe" },
+  { pattern: /\beurope\b/i, canonical: "Europe" },
+  { pattern: /\bnigeria\b/i, canonical: "Nigeria" },
+  { pattern: /\bghana\b/i, canonical: "Ghana" },
+  { pattern: /\bkenya\b/i, canonical: "Kenya" },
+  { pattern: /\brwanda\b/i, canonical: "Rwanda" },
+  { pattern: /\bmena\b/i, canonical: "MENA" },
+  { pattern: /\bmiddle east\b/i, canonical: "Middle East" },
+  { pattern: /\bemea\b/i, canonical: "EMEA" },
+  { pattern: /\bapac\b/i, canonical: "APAC" },
+  { pattern: /\b(?:uk|united kingdom)\b/i, canonical: "UK" },
+  { pattern: /\b(?:usa|united states|\bus\b)\b/i, canonical: "US" },
+  { pattern: /\bcanada\b/i, canonical: "Canada" },
+  { pattern: /\bsoutheast asia\b/i, canonical: "Southeast Asia" },
+  { pattern: /\bsouth asia\b/i, canonical: "South Asia" },
+  { pattern: /\basia\b/i, canonical: "Asia" }
+];
+function isSubmissionItem(item) {
+  const trimmed = item.trim();
+  if (!trimmed) return false;
+  if (SUBMISSION_ITEM_RE.test(trimmed)) return true;
+  if (ELIGIBILITY_RULE_RE.test(trimmed)) return false;
+  return false;
+}
+function isWorkingHoursOrSoftRule(item) {
+  const trimmed = item.trim();
+  if (!trimmed) return true;
+  if (WORKING_HOURS_NOISE_RE.test(trimmed)) return true;
+  if (SOFT_SKILL_NOISE_RE.test(trimmed) && !PURE_ELIGIBILITY_WITHOUT_SKILL_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+function isSkillOrToolItem(item) {
+  const trimmed = item.trim();
+  if (!trimmed) return false;
+  if (!TECH_SKILL_WORD_RE.test(trimmed)) return false;
+  if (EXPERIENCE_YEARS_RE.test(trimmed)) {
+    const skillMatches = trimmed.match(new RegExp(TECH_SKILL_WORD_RE.source, "gi")) || [];
+    if (skillMatches.length <= 1) return false;
+  }
+  if (PURE_ELIGIBILITY_WITHOUT_SKILL_RE.test(trimmed)) return false;
+  return true;
+}
+function extractSkillNames(raw) {
+  const cleaned = raw.trim().replace(/^(?:experience\s+(?:with|in)|proficiency\s+(?:with|in)|strong\s+(?:knowledge|experience|skills?)\s+(?:of|in|with)|knowledge\s+of|familiarity\s+with|hands[- ]on\s+(?:experience\s+)?(?:with|in)|skills?\s*:\s*|tools?\s*:\s*|tech\s*stack\s*:\s*|must\s+know|proficient\s+in|working\s+knowledge\s+of)\s*/i, "").replace(/^(?:required|preferred|bonus|nice\s+to\s+have)\s*:\s*/i, "").replace(/\.$/, "").trim();
+  if (!cleaned) return [];
+  const protectedStr = cleaned.replace(/ci\/cd/gi, "CI__CD");
+  const tokens = splitOutsideParens(protectedStr, /* @__PURE__ */ new Set([",", ";", "/"])).flatMap((part) => part.split(/\s+(?:and|or)\s+/i)).map(
+    (t) => t.replace(/CI__CD/g, "CI/CD").replace(/^[\s•*\-–—]+/, "").replace(/^(?:a|an|the)\s+/i, "").replace(/\s+(?:experience|skills?|knowledge|proficiency|expertise|background|tools?)$/i, "").trim()
+  ).filter((t) => t.length >= 2 && t.length <= 40);
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const t of tokens) {
+    const k = t.toLowerCase();
+    if (seen.has(k)) continue;
+    if (isWorkingHoursOrSoftRule(t)) continue;
+    seen.add(k);
+    out.push(t);
+  }
+  return out;
+}
+function isPureLocationRule(rule) {
+  const trimmed = rule.trim().replace(/\.$/, "");
+  if (!trimmed) return false;
+  if (/\b(undergraduate|postgraduate|graduate|masters?|phd|level|cgpa|gpa|2:1|2:2|first class|second class|age|years? old|under \d{2}|years?\s+of\s+experience|experience|female|women|male|degree|course|computer science|engineering)\b/i.test(
+    trimmed
+  )) {
+    return false;
+  }
+  if (/^location\s*:/i.test(trimmed)) return true;
+  if (LOCATION_ONLY_REGION_RE.test(trimmed)) return true;
+  return false;
+}
+function extractLocationTokens(rule) {
+  const stripped = rule.trim().replace(/\.$/, "").replace(LOCATION_PREFIX_RE, "").trim();
+  if (!stripped) return [];
+  const parts = splitOutsideParens(stripped, /* @__PURE__ */ new Set([",", ";", "/"])).flatMap((p) => p.split(/\s+(?:or|and)\s+/i)).map((p) => p.trim()).filter(Boolean);
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const part of parts) {
+    const matched = KNOWN_REGIONS_MAP.find((r) => r.pattern.test(part));
+    const label = matched ? matched.canonical : part;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+  }
+  return out;
+}
+function formatLocationList(places) {
+  if (places.length === 0) return "";
+  if (places.length === 1) return `Location: ${places[0]}`;
+  if (places.length === 2) return `Location: ${places[0]} or ${places[1]}`;
+  return `Location: ${places.slice(0, -1).join(", ")} or ${places[places.length - 1]}`;
+}
+function mergeLocationEligibilityRules(rules) {
+  const locationPlaces = [];
+  const seenPlaces = /* @__PURE__ */ new Set();
+  let firstLocationIndex = -1;
+  let locationRuleCount = 0;
+  const nonLocation = [];
+  for (let i = 0; i < rules.length; i += 1) {
+    const r = rules[i].trim();
+    if (!r) continue;
+    if (isPureLocationRule(r)) {
+      if (firstLocationIndex === -1) firstLocationIndex = i;
+      locationRuleCount += 1;
+      for (const place of extractLocationTokens(r)) {
+        const key = place.toLowerCase();
+        if (!seenPlaces.has(key)) {
+          seenPlaces.add(key);
+          locationPlaces.push(place);
+        }
+      }
+    } else {
+      nonLocation.push({ index: i, text: r });
+    }
+  }
+  if (locationRuleCount <= 1) {
+    return rules.map((r) => r.trim()).filter(Boolean);
+  }
+  const mergedLocation = formatLocationList(locationPlaces);
+  const result = [];
+  let inserted = false;
+  for (const item of nonLocation) {
+    if (!inserted && item.index > firstLocationIndex) {
+      result.push(mergedLocation);
+      inserted = true;
+    }
+    result.push(item.text);
+  }
+  if (!inserted && mergedLocation) {
+    result.push(mergedLocation);
+  }
+  return result;
+}
+function splitOutsideParens(input, delimiters) {
+  const parts = [];
+  let buf = "";
+  let depth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "(") {
+      depth += 1;
+      buf += ch;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      buf += ch;
+    } else if (depth === 0 && delimiters.has(ch)) {
+      parts.push(buf);
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf) parts.push(buf);
+  return parts;
+}
+function cleanChecklistToken(token) {
+  return token.replace(/^[\s•*\-–—]+/, "").replace(/^(?:and|or)\s+/i, "").replace(/[.;:\s]+$/, "").trim();
+}
+var GENERIC_LIST_PREFIX_RE = /^(?:required\s+documents|documents\s+required|documents\s+needed|supporting\s+documents|application\s+documents|documents|what\s+you\s+need|you(?:'ll|\s+will)\s+need|requirements|required|attachments|submit|checklist)\s*:\s*/i;
+function splitCommaSeparatedChecklistItems(rawItems) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushUnique = (val) => {
+    const clean = cleanChecklistToken(val);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const raw of rawItems || []) {
+    const str = String(raw || "").trim();
+    if (!str) continue;
+    const coarseSegments = splitOutsideParens(str, /* @__PURE__ */ new Set(["\n", ";", "\u2022"]));
+    for (const seg of coarseSegments) {
+      const trimmedSeg = seg.trim().replace(GENERIC_LIST_PREFIX_RE, "");
+      if (!trimmedSeg) continue;
+      const colonIdx = trimmedSeg.indexOf(":");
+      if (colonIdx > 0 && colonIdx < 45 && !trimmedSeg.slice(0, colonIdx).includes(",")) {
+        pushUnique(trimmedSeg);
+        continue;
+      }
+      const commaParts = splitOutsideParens(trimmedSeg, /* @__PURE__ */ new Set([","]));
+      if (commaParts.length > 1) {
+        for (const part of commaParts) {
+          pushUnique(part);
+        }
+      } else {
+        pushUnique(trimmedSeg);
+      }
+    }
+  }
+  return out;
+}
+function splitEligibilityAndDocuments(rawEligibility, rawRequirements) {
+  const eligibility = [];
+  const requirements = [];
+  const seenElig = /* @__PURE__ */ new Set();
+  const seenReq = /* @__PURE__ */ new Set();
+  const pushElig = (val) => {
+    const clean = val.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seenElig.has(key)) return;
+    seenElig.add(key);
+    eligibility.push(clean);
+  };
+  const pushReq = (val) => {
+    const clean = val.trim();
+    const key = clean.toLowerCase();
+    if (!clean || seenReq.has(key)) return;
+    seenReq.add(key);
+    requirements.push(clean);
+  };
+  const hasExplicitEligibility = Array.isArray(rawEligibility);
+  for (const item of rawEligibility || []) {
+    pushElig(String(item));
+  }
+  const expandedRequirements = splitCommaSeparatedChecklistItems(
+    (rawRequirements || []).map((r) => String(r))
+  );
+  for (const clean of expandedRequirements) {
+    if (!clean) continue;
+    if (isSubmissionItem(clean)) {
+      pushReq(clean);
+    } else if (!hasExplicitEligibility || ELIGIBILITY_RULE_RE.test(clean)) {
+      pushElig(clean);
+    } else {
+      pushReq(clean);
+    }
+  }
+  return { eligibility, requirements };
+}
+function normalizeEligibilityAndSkills(params) {
+  const isJobOrInternship = params.category === "job" || params.category === "internship";
+  const separated = splitEligibilityAndDocuments(params.eligibility, params.requirements);
+  const skillList = [];
+  const seenSkills = /* @__PURE__ */ new Set();
+  const pushSkill = (name) => {
+    const clean = name.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenSkills.has(key)) return;
+    seenSkills.add(key);
+    skillList.push(clean);
+  };
+  for (const s of params.skills || []) {
+    for (const part of extractSkillNames(String(s))) {
+      pushSkill(part);
+    }
+  }
+  const filteredEligibility = [];
+  for (const rule of separated.eligibility) {
+    if (isWorkingHoursOrSoftRule(rule)) {
+      continue;
+    }
+    if (isSkillOrToolItem(rule)) {
+      if (isJobOrInternship) {
+        for (const skill of extractSkillNames(rule)) {
+          pushSkill(skill);
+        }
+      }
+      continue;
+    }
+    filteredEligibility.push(rule);
+  }
+  const mergedEligibility = mergeLocationEligibilityRules(filteredEligibility).slice(
+    0,
+    MAX_ELIGIBILITY_RULES
+  );
+  return {
+    eligibility: mergedEligibility,
+    requirements: separated.requirements,
+    skills: isJobOrInternship ? skillList.slice(0, 20) : []
+  };
+}
+
+// server/extractErrors.ts
+function classifyExtractionError(err) {
+  const rawMessage = err instanceof Error ? err.message : typeof err === "string" ? err : "Unknown extraction error";
+  const statusFromErr = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : null;
+  const lower = rawMessage.toLowerCase();
+  if (statusFromErr === 413 || lower.includes("too large") || lower.includes("payload size") || lower.includes("request size") || lower.includes("exceeds the limit") || lower.includes("entity.too.large")) {
+    return {
+      status: 413,
+      userMessage: "Your screenshots are too large to process (over 10 MB). Try fewer or smaller images.",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
+  if (statusFromErr === 429 || lower.includes("429") || lower.includes("resource_exhausted") || lower.includes("rate limit") || lower.includes("quota") || lower.includes("too many requests")) {
+    return {
+      status: 429,
+      userMessage: "Too many requests right now (rate limit). Wait a few seconds and try again.",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
+  if (err instanceof SyntaxError || lower.includes("unexpected token") || lower.includes("json")) {
+    return {
+      status: 502,
+      userMessage: "Could not read the extracted details cleanly. Please try again or paste the text.",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
+  if (statusFromErr === 400 || lower.includes("unable to process input image") || lower.includes("invalid image") || lower.includes("could not decode") || lower.includes("unsupported mime") || lower.includes("invalid_argument") || lower.includes("corrupt")) {
+    return {
+      status: 400,
+      userMessage: "Could not read the image. Try a clearer PNG or JPG screenshot, or paste the text instead.",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
+  if (statusFromErr === 401 || statusFromErr === 403 || lower.includes("api key") || lower.includes("permission_denied")) {
+    return {
+      status: 500,
+      userMessage: "Could not connect to the reading service right now (configuration error).",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
+  const shortReason = rawMessage.replace(/\s+/g, " ").trim().slice(0, 140);
+  return {
+    status: statusFromErr && statusFromErr >= 400 && statusFromErr < 600 ? statusFromErr : 500,
+    userMessage: shortReason ? `Could not read that opportunity: ${shortReason}` : "Could not read that opportunity right now. Please try again.",
+    logError: rawMessage.slice(0, 1900)
+  };
+}
+
+// server/extract.ts
+var GEMINI_MODEL = "gemini-4-hydrogen";
+var cachedAi = null;
+function getAiClient() {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build"
+        }
+      }
+    });
+  }
+  return cachedAi;
+}
+var cachedFbConfig2 = null;
+function getFirebaseConfig2() {
+  if (cachedFbConfig2) return cachedFbConfig2;
+  try {
+    const raw = fs2.readFileSync(path2.resolve(process.cwd(), "firebase-applet-config.json"), "utf8");
+    cachedFbConfig2 = JSON.parse(raw);
+    return cachedFbConfig2;
+  } catch {
+    return null;
+  }
+}
+function isPrivateOrBlockedHostname(hostname) {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "127.0.0.1" || lower === "0.0.0.0" || lower === "::1" || lower === "[::1]" || lower.endsWith(".local") || lower.endsWith(".internal")) {
+    return true;
+  }
+  const ipv4Match = lower.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+function htmlToPlainText(html) {
+  return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<noscript[\s\S]*?<\/noscript>/gi, " ").replace(/<svg[\s\S]*?<\/svg>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+}
+async function fetchLinkText(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "Invalid URL format." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "Only http and https links are supported." };
+  }
+  if (isPrivateOrBlockedHostname(parsed.hostname)) {
+    return { ok: false, error: "That URL cannot be fetched." };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1e4);
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
+      }
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Link returned status ${res.status}.` };
+    }
+    const contentType = res.headers.get("content-type") || "";
+    const rawBody = await res.text();
+    const cleaned = contentType.includes("text/plain") ? rawBody.trim() : htmlToPlainText(rawBody);
+    if (cleaned.length < 300) {
+      return {
+        ok: false,
+        error: `Fetched page text too short (${cleaned.length} chars).`
+      };
+    }
+    return { ok: true, text: cleaned.slice(0, 14e3) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Failed to fetch link."
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+var extractionResponseSchema = {
+  type: Type.OBJECT,
+  properties: {
+    isOpportunity: {
+      type: Type.BOOLEAN,
+      description: "True only if the input describes a scholarship, internship, job, grant, fellowship, or student/career opportunity."
+    },
+    title: {
+      type: Type.STRING,
+      description: "Clear, clean title of the opportunity without asterisks or emojis."
+    },
+    category: {
+      type: Type.STRING,
+      enum: ["scholarship", "internship", "job", "grant", "fellowship", "other"]
+    },
+    organisation: {
+      type: Type.STRING,
+      nullable: true,
+      description: "Organising body or sponsor name if stated, otherwise null."
+    },
+    deadline: {
+      type: Type.OBJECT,
+      properties: {
+        date: {
+          type: Type.STRING,
+          nullable: true,
+          description: "Deadline date in YYYY-MM-DD copied/resolved from input, or null if rolling/none/unknown."
+        },
+        time: {
+          type: Type.STRING,
+          nullable: true,
+          description: "Deadline time in 24h HH:mm ONLY if explicitly given in the input, otherwise null."
+        },
+        timezone: {
+          type: Type.STRING,
+          nullable: true,
+          description: "IANA timezone ONLY if explicitly stated in the input (e.g. Africa/Lagos, UTC), otherwise null."
+        },
+        sourceText: {
+          type: Type.STRING,
+          nullable: true,
+          description: "Exact phrase or sentence from the input where the deadline came from."
+        },
+        confidence: {
+          type: Type.STRING,
+          enum: ["high", "low", "none"]
+        },
+        reason: {
+          type: Type.STRING,
+          nullable: true,
+          description: "Short plain-English explanation of how the deadline was read or why confidence is low/none."
+        }
+      },
+      required: ["confidence"]
+    },
+    opensOn: {
+      type: Type.STRING,
+      nullable: true,
+      description: "Opening date if mentioned, otherwise null."
+    },
+    otherDates: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING },
+          date: { type: Type.STRING }
+        },
+        required: ["label", "date"]
+      }
+    },
+    benefits: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Concise list of benefits/awards (tuition, stipend, mentorship, salary)."
+    },
+    eligibility: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'ONLY true eligibility rules (MAXIMUM 6 items): location/nationality, education level or year, field of study, years of experience, grades/CGPA, age (or gender if explicitly restricted). Merge related location rules into ONE item (e.g. "Location: LATAM, Africa or Eastern Europe"). NEVER put technical skills/tools, working-hours overlap, soft skills, documents, essays, forms, fees, or interviews here.'
+    },
+    skills: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'For jobs and internships ONLY: short list of wanted technical skills, languages, frameworks, APIs, databases, cloud, or tools (e.g. ["Python", "REST APIs", "PostgreSQL", "Rust"]). Return [] for scholarships, grants, fellowships, or if none are listed.'
+    },
+    requirements: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'ONLY things the applicant must prepare or submit ("What you need"): return ONE separate array item per document, essay, form, fee, or interview (e.g. ["CV", "Academic transcript", "Passport photo", "Recommendation letter (2)", "Essay: 500 words on leadership"]). NEVER combine multiple items into one comma-separated string. NEVER put eligibility rules or skills here. When an item has details (topic, word limit, format, fee amount), format it as "Item: short detail". Return [] if the post lists none.'
+    },
+    applicationUrl: {
+      type: Type.STRING,
+      nullable: true,
+      description: "Application URL copied from input if present, otherwise null."
+    },
+    missing: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Names of important missing details (e.g. deadline, deadline_time, applicationUrl, benefits)."
+    }
+  },
+  required: [
+    "isOpportunity",
+    "title",
+    "category",
+    "deadline",
+    "otherDates",
+    "benefits",
+    "eligibility",
+    "skills",
+    "requirements",
+    "missing"
+  ]
+};
+async function verifyFirebaseUserId(idToken) {
+  const cfg = getFirebaseConfig2();
+  if (!cfg || !cfg.apiKey) return null;
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken })
+      }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.users?.[0]?.localId ?? null;
+  } catch {
+    return null;
+  }
+}
+async function writeExtractionLogViaRest(params) {
+  const cfg = getFirebaseConfig2();
+  if (!cfg) return false;
+  const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const docPath = `projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents/extractionLogs/${logId}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents:commit`;
+  const fields = {
+    userId: { stringValue: params.userId },
+    inputType: { stringValue: params.inputType },
+    model: { stringValue: params.model.slice(0, 100) },
+    rawResponse: { stringValue: params.rawResponse.slice(0, 19e3) },
+    error: params.error ? { stringValue: params.error.slice(0, 1900) } : { nullValue: null }
+  };
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.idToken}`
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docPath,
+              fields
+            },
+            updateTransforms: [
+              {
+                fieldPath: "createdAt",
+                setToServerValue: "REQUEST_TIME"
+              }
+            ]
+          }
+        ]
+      })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+async function handleExtractRequest(body, authHeader) {
+  const inputType = body.inputType === "link" || body.inputType === "screenshot" ? body.inputType : "text";
+  const userTimezone = resolveValidTimezone(body.userTimezone, "Africa/Lagos");
+  const todayDate = body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate) ? body.todayDate : DateTime2.now().setZone(userTimezone).toISODate() || "2026-12-14";
+  const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+  const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
+  let textContent = (body.text || "").trim();
+  const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+  if (inputType === "link") {
+    const urlStr = (body.url || "").trim();
+    if (!urlStr) {
+      return {
+        status: 400,
+        payload: { ok: false, fallbackToText: true, message: "Please enter a link to read." }
+      };
+    }
+    const fetched = await fetchLinkText(urlStr);
+    if (!fetched.ok || !fetched.text) {
+      if (bearerToken && verifiedUid) {
+        await writeExtractionLogViaRest({
+          idToken: bearerToken,
+          userId: verifiedUid,
+          inputType,
+          model: GEMINI_MODEL,
+          rawResponse: "",
+          error: fetched.error || "Link fetch failed or too short."
+        });
+      }
+      return {
+        status: 200,
+        payload: {
+          ok: false,
+          fallbackToText: true,
+          message: "We couldn't read enough text from that link. Please copy the post and paste it in the Text tab.",
+          model: GEMINI_MODEL,
+          rawResponse: ""
+        }
+      };
+    }
+    textContent = `Source URL: ${urlStr}
+
+${fetched.text}`;
+  }
+  if (inputType === "text" && textContent.length < 15) {
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        message: "Paste a longer message or post so we can read the details."
+      }
+    };
+  }
+  if (inputType === "screenshot") {
+    if (images.length === 0) {
+      return {
+        status: 400,
+        payload: {
+          ok: false,
+          message: "Add at least 1 screenshot image (up to 3) before reading.",
+          error: "No screenshot images attached",
+          model: GEMINI_MODEL
+        }
+      };
+    }
+    const totalBase64Bytes = images.reduce(
+      (sum, img) => sum + (typeof img?.data === "string" ? img.data.length : 0),
+      0
+    );
+    if (totalBase64Bytes > 10 * 1024 * 1024) {
+      const errMsg = "Total screenshot payload exceeds 10 MB limit";
+      let loggedByServer = false;
+      if (bearerToken && verifiedUid) {
+        loggedByServer = await writeExtractionLogViaRest({
+          idToken: bearerToken,
+          userId: verifiedUid,
+          inputType,
+          model: GEMINI_MODEL,
+          rawResponse: "",
+          error: errMsg
+        });
+      }
+      return {
+        status: 413,
+        payload: {
+          ok: false,
+          message: "Your screenshots are too large (over 10 MB). Remove one or try smaller images.",
+          error: errMsg,
+          model: GEMINI_MODEL,
+          loggedByServer
+        }
+      };
+    }
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    const errMsg = "GEMINI_API_KEY is not configured on the server.";
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse: "",
+        error: errMsg
+      });
+    }
+    return {
+      status: 500,
+      payload: {
+        ok: false,
+        message: "Gemini API key is not configured on the server.",
+        error: errMsg,
+        model: GEMINI_MODEL,
+        loggedByServer
+      }
+    };
+  }
+  const systemInstruction = [
+    "You extract structured student opportunity details (scholarships, internships, jobs, grants, fellowships) from WhatsApp posts, web pages, or screenshots.",
+    `Today's date is ${todayDate} in user timezone ${userTimezone}.`,
+    "CRITICAL RULES:",
+    "1. Copy dates ONLY from the input and NEVER invent anything. If a field is not stated in the input, use null and list the missing field name in missing[].",
+    "2. The deadline is strictly the LAST day to apply. Opening dates go in opensOn, and interview/results dates go in otherDates[] (do not repeat opensOn inside otherDates[]) \u2014 NEVER put an opening date as the deadline.",
+    '3. Set deadline.confidence to "low" if: the deadline is an extension, the year is missing, the time of day is missing, or the date is relative (e.g. "this Friday", "next week"). Put a short, plain-English explanation in deadline.reason (for example: "The post gives a date but no time, so we used the end of the day.").',
+    '4. If the opportunity is rolling or has no deadline stated, set deadline.date = null, deadline.time = null, and deadline.confidence = "none".',
+    "5. If the input is NOT an opportunity (e.g. random chat, meme, receipt, news unrelated to applying), set isOpportunity = false.",
+    "6. Format title in natural Title Case (no ALL CAPS shouting, no markdown asterisks, no emojis). Keep benefits concise and faithful to the input.",
+    '7. STRICTLY separate eligibility[] ("Can you apply?"), skills[] ("Skills they want"), and requirements[] ("What you need"):',
+    '   - eligibility[] holds ONLY true eligibility rules (MAX 6 items): location/nationality, education level or year, field of study, years of experience, grades/CGPA, age (or gender if restricted). Merge related location rules into ONE item (e.g. "Location: LATAM, Africa or Eastern Europe"). Do NOT include working-hours/timezone overlap, soft skills, or tech skills/tools.',
+    '   - skills[] (ONLY for category "job" or "internship") holds concise names of wanted technical skills and tools (e.g. "Python", "APIs", "PostgreSQL", "Rust", "HubSpot", "AWS"). Set skills[] to [] for non-job categories.',
+    "   - requirements[] holds ONLY items the applicant must prepare or submit: documents (CV, transcript, ID, passport, admission letter, recommendation letters, photos), essays (include topic, word limit, and format if stated), forms, fees, interviews.",
+    '   - Put EACH document, essay, form, fee, or interview as its own separate array item (e.g. "CV", "Academic transcript", "Passport photo", "Recommendation letter (2)") \u2014 NEVER join multiple items with commas inside one string. When an item has extra details (e.g. essay topic, word limit, format), write "Item: short detail" (e.g. "Essay: 500 words on leadership").',
+    "   - NEVER put eligibility rules or skills inside requirements[]. If the post does not mention any documents, essays, forms, fees, or interviews to submit, set requirements[] to an empty array []."
+  ].join("\n");
+  const parts = [];
+  for (const img of images) {
+    if (img?.data && img?.mimeType) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data
+        }
+      });
+    }
+  }
+  if (inputType === "screenshot" && parts.length === 0) {
+    const errMsg = "Could not read the uploaded image data.";
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse: "",
+        error: errMsg
+      });
+    }
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        message: "Could not read the image. Try selecting a PNG, JPG, or WebP screenshot again.",
+        error: errMsg,
+        model: GEMINI_MODEL,
+        loggedByServer
+      }
+    };
+  }
+  parts.push({
+    text: textContent ? `Extract the opportunity details from this input:
+
+${textContent}` : "Extract the opportunity details from the attached screenshot(s)."
+  });
+  let rawResponse = "";
+  let extractionError = null;
+  try {
+    const ai = getAiClient();
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: { parts },
+      config: {
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema: extractionResponseSchema
+      }
+    });
+    rawResponse = (response.text ?? "").trim();
+    const parsed = JSON.parse(rawResponse);
+    const validCategories = [
+      "scholarship",
+      "internship",
+      "job",
+      "grant",
+      "fellowship",
+      "other"
+    ];
+    const normalizedCategory = validCategories.includes(parsed.category) ? parsed.category : "other";
+    const dl = parsed.deadline || {
+      date: null,
+      time: null,
+      timezone: null,
+      sourceText: null,
+      confidence: "none",
+      reason: null
+    };
+    const built = buildDeadlineUtcIso({
+      date: dl.date,
+      time: dl.time,
+      timezone: dl.timezone,
+      userTimezone
+    });
+    let finalConfidence = dl.confidence || "none";
+    let finalReason = dl.reason || null;
+    if (!built.deadlineAtIso) {
+      finalConfidence = "none";
+      if (!finalReason) {
+        finalReason = "No closing date was found in the post.";
+      }
+    } else if (built.defaultedTime && finalConfidence === "high") {
+      finalConfidence = "low";
+      if (!finalReason) {
+        finalReason = "The post gives a date but no time, so we used the end of the day.";
+      }
+    }
+    const separated = normalizeEligibilityAndSkills({
+      category: normalizedCategory,
+      eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
+      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
+      requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : []
+    });
+    const normalized = {
+      isOpportunity: Boolean(parsed.isOpportunity),
+      title: (parsed.title || "Untitled opportunity").trim().slice(0, 200),
+      category: normalizedCategory,
+      organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
+      deadline: {
+        date: dl.date || null,
+        time: dl.time || null,
+        timezone: dl.timezone || null,
+        sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
+        confidence: finalConfidence,
+        reason: finalReason
+      },
+      opensOn: parsed.opensOn || null,
+      otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
+      benefits: Array.isArray(parsed.benefits) ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10) : [],
+      eligibility: separated.eligibility,
+      skills: separated.skills,
+      requirements: separated.requirements.slice(0, 20),
+      applicationUrl: parsed.applicationUrl || (inputType === "link" && body.url ? body.url.trim() : null),
+      missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : []
+    };
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse,
+        error: null
+      });
+    }
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        extraction: normalized,
+        deadlineAtIso: built.deadlineAtIso,
+        resolvedTimezone: built.resolvedTimezone,
+        defaultedTime: built.defaultedTime,
+        model: GEMINI_MODEL,
+        rawResponse: rawResponse.slice(0, 19e3),
+        loggedByServer
+      }
+    };
+  } catch (err) {
+    const classified = classifyExtractionError(err);
+    extractionError = classified.logError;
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: GEMINI_MODEL,
+        rawResponse,
+        error: extractionError
+      });
+    }
+    return {
+      status: classified.status,
+      payload: {
+        ok: false,
+        message: classified.userMessage,
+        error: extractionError,
+        model: GEMINI_MODEL,
+        rawResponse: rawResponse.slice(0, 19e3),
+        loggedByServer
+      }
+    };
+  }
+}
+
+// server/remindersService.ts
+import crypto from "node:crypto";
+import { DateTime as DateTime3 } from "luxon";
+
+// server/emailTemplate.ts
+function escapeHtml(raw) {
+  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function sanitizeHttpUrl(raw) {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function selectRequirementsForEmail(requirements, completedRequirements, isFirstEmail) {
+  const cleaned = requirements.map((r) => r.trim()).filter(Boolean);
+  if (isFirstEmail) {
+    return cleaned;
+  }
+  const doneSet = new Set(completedRequirements.map((r) => r.trim()));
+  return cleaned.filter((r) => !doneSet.has(r));
+}
+function buildReminderEmail(params) {
+  const firstName = (params.firstName || "Friend").trim() || "Friend";
+  const tz = resolveValidTimezone(params.timezone, "Africa/Lagos");
+  const baseUrl = params.appBaseUrl.replace(/\/+$/, "");
+  const soonest = params.items[0];
+  const timeLeft = formatTimeLeftForSubject(soonest.deadlineAtIso, tz, params.nowIso);
+  const subject = params.items.length === 1 ? `${firstName}, ${soonest.title} closes in ${timeLeft}` : `${firstName}, ${soonest.title} closes in ${timeLeft} (+${params.items.length - 1} more)`;
+  const unsubscribeUrl = `${baseUrl}/api/unsubscribe?token=${encodeURIComponent(params.unsubscribeToken)}`;
+  const cardsHtml = params.items.map((item) => {
+    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
+    const benefitLine = item.benefits.trim() || "See the official post for full benefits.";
+    const checklist = selectRequirementsForEmail(
+      item.requirements,
+      item.completedRequirements,
+      item.isFirstEmailForOpportunity
+    );
+    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
+    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
+    let checklistHtml = "";
+    if (item.requirements.length > 0) {
+      const heading = item.isFirstEmailForOpportunity ? "What you need" : "Still left on your checklist";
+      if (checklist.length > 0) {
+        const rows = checklist.map((req) => `<li style="margin:4px 0;color:#4e5a6a;">${escapeHtml(req)}</li>`).join("");
+        checklistHtml = `
+            <p style="margin:14px 0 6px 0;font-weight:700;color:#17253a;">${escapeHtml(heading)}</p>
+            <ul style="margin:0 0 14px 18px;padding:0;">${rows}</ul>
+          `;
+      } else {
+        checklistHtml = `
+            <p style="margin:14px 0;color:#2b6e26;font-weight:700;">All checklist items ticked off \u2014 ready to submit!</p>
+          `;
+      }
+    }
+    return `
+        <div style="background:#eef3f8;border:1px solid #c9d3de;border-radius:16px;padding:18px;margin-bottom:16px;">
+          <h2 style="margin:0 0 6px 0;font-size:20px;line-height:1.3;color:#17253a;">${escapeHtml(item.title)}</h2>
+          <p style="margin:0 0 10px 0;font-size:15px;font-weight:700;color:#17253a;">Closes: ${escapeHtml(closingExact)}</p>
+          <p style="margin:0 0 12px 0;font-size:15px;line-height:1.5;color:#4e5a6a;"><strong style="color:#17253a;">What you get:</strong> ${escapeHtml(benefitLine)}</p>
+          ${checklistHtml}
+          <div style="margin-top:16px;">
+            <a href="${escapeHtml(applyHref)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:10px;">Open the application</a>
+          </div>
+          <p style="margin:14px 0 0 0;font-size:14px;">
+            <a href="${escapeHtml(appliedHref)}" style="color:#17253a;text-decoration:underline;">I've already applied, stop reminding me</a>
+          </p>
+        </div>
+      `;
+  }).join("");
+  const html = `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:0;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
+    <div style="max-width:560px;margin:0 auto;padding:24px 16px;">
+      <p style="margin:0 0 8px 0;font-size:18px;font-weight:700;color:#17253a;">Hi ${escapeHtml(firstName)},</p>
+      <p style="margin:0 0 18px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">Quick nudge from Oya Apply so this deadline does not slip past you.</p>
+      ${cardsHtml}
+      <hr style="border:none;border-top:1px solid #c9d3de;margin:24px 0 14px 0;" />
+      <p style="margin:0;font-size:13px;line-height:1.5;color:#4e5a6a;">
+        You're receiving this because email reminders are turned on in Oya Apply.
+        <a href="${escapeHtml(unsubscribeUrl)}" style="color:#4e5a6a;text-decoration:underline;">Unsubscribe from reminder emails</a>
+      </p>
+    </div>
+  </body>
+</html>`;
+  const textParts = params.items.map((item) => {
+    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
+    const benefitLine = item.benefits.trim() || "See official post for details.";
+    const checklist = selectRequirementsForEmail(
+      item.requirements,
+      item.completedRequirements,
+      item.isFirstEmailForOpportunity
+    );
+    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
+    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
+    const lines = [
+      item.title,
+      `Closes: ${closingExact}`,
+      `What you get: ${benefitLine}`
+    ];
+    if (checklist.length > 0) {
+      lines.push(item.isFirstEmailForOpportunity ? "What you need:" : "Still unticked:");
+      for (const req of checklist) lines.push(`- ${req}`);
+    }
+    lines.push(`Open the application: ${applyHref}`);
+    lines.push(`I've already applied, stop reminding me: ${appliedHref}`);
+    return lines.join("\n");
+  });
+  const text = [
+    `Hi ${firstName},`,
+    "",
+    "Quick nudge from Oya Apply so this deadline does not slip past you.",
+    "",
+    textParts.join("\n\n---\n\n"),
+    "",
+    `Unsubscribe: ${unsubscribeUrl}`
+  ].join("\n");
+  return { subject, html, text };
+}
+function buildActionPageHtml(params) {
+  const safeAppUrl = sanitizeHttpUrl(params.appUrl) || "/";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${escapeHtml(params.title)} \u2014 Oya Apply</title>
+  </head>
+  <body style="margin:0;padding:24px;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,sans-serif;">
+    <main style="max-width:460px;margin:48px auto;background:#eef3f8;border:1px solid #c9d3de;border-radius:20px;padding:24px;">
+      <h1 style="margin:0 0 12px 0;font-size:26px;line-height:1.25;color:#17253a;">${escapeHtml(params.title)}</h1>
+      <p style="margin:0 0 22px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">${escapeHtml(params.message)}</p>
+      <a href="${escapeHtml(safeAppUrl)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:12px;">Back to Oya Apply</a>
+    </main>
+  </body>
+</html>`;
+}
+
+// server/mailer.ts
+import nodemailer from "nodemailer";
+var cachedTransport = null;
+var cachedTransportKey = null;
+function getGmailSmtpConfig(env = process.env) {
+  const user = (env.GMAIL_USER || "").trim();
+  const appPassword = (env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
+  if (!user || !appPassword) return null;
+  return {
+    user,
+    appPassword,
+    from: `Oya Apply <${user}>`
+  };
+}
+function getMissingGmailConfigMessage(env = process.env) {
+  const missing = [];
+  if (!(env.GMAIL_USER || "").trim()) missing.push("GMAIL_USER");
+  if (!(env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "")) missing.push("GMAIL_APP_PASSWORD");
+  if (missing.length === 0) return "";
+  return `Gmail email sending is not set up yet \u2014 add ${missing.join(" and ")} in Secrets.`;
+}
+function isValidRecipientEmail(email) {
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (/[\r\n]/.test(trimmed)) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+function describeGmailSmtpError(err) {
+  const anyErr = err && typeof err === "object" ? err : {};
+  const code = String(anyErr.code || "").toUpperCase();
+  const responseCode = Number(anyErr.responseCode || 0);
+  const rawText = [anyErr.response, anyErr.message].filter(Boolean).join(" ");
+  const lower = rawText.toLowerCase();
+  if (code === "EAUTH" || responseCode === 535 || responseCode === 534 || lower.includes("invalid login") || lower.includes("username and password not accepted") || lower.includes("badcredentials") || lower.includes("application-specific password") || lower.includes("authentication failed")) {
+    return {
+      status: 502,
+      isAuthError: true,
+      message: "Gmail rejected the login. Check that GMAIL_USER is the full Gmail address and GMAIL_APP_PASSWORD is a 16-character Google App Password (with 2-Step Verification enabled), not your normal Gmail password."
+    };
+  }
+  if (code === "EENVELOPE" || responseCode === 550 || responseCode === 553 || lower.includes("recipient address rejected")) {
+    return {
+      status: 400,
+      isAuthError: false,
+      message: "Gmail rejected the recipient email address. Double-check the address and try again."
+    };
+  }
+  if (code === "ETIMEDOUT" || code === "ECONNECTION" || code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ESOCKET" || lower.includes("timed out") || lower.includes("connection closed")) {
+    return {
+      status: 502,
+      isAuthError: false,
+      message: "Could not connect to Gmail SMTP (smtp.gmail.com:465). Please try again in a moment."
+    };
+  }
+  return {
+    status: 502,
+    isAuthError: false,
+    message: "Gmail could not send this email right now. Double-check GMAIL_USER and GMAIL_APP_PASSWORD in Secrets."
+  };
+}
+function getGmailTransporter(config) {
+  const key = `${config.user}\0${config.appPassword}`;
+  if (!cachedTransport || cachedTransportKey !== key) {
+    if (cachedTransport) {
+      cachedTransport.close();
+    }
+    cachedTransport = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      auth: {
+        user: config.user,
+        pass: config.appPassword
+      },
+      connectionTimeout: 1e4,
+      greetingTimeout: 1e4,
+      socketTimeout: 15e3
+    });
+    cachedTransportKey = key;
+  }
+  return cachedTransport;
+}
+async function sendEmailViaGmail(params) {
+  const config = getGmailSmtpConfig();
+  if (!config) {
+    return {
+      ok: false,
+      status: 503,
+      isAuthError: false,
+      message: getMissingGmailConfigMessage()
+    };
+  }
+  const recipient = params.to.trim();
+  if (!isValidRecipientEmail(recipient)) {
+    return {
+      ok: false,
+      status: 400,
+      isAuthError: false,
+      message: "Please enter a valid recipient email address."
+    };
+  }
+  const cleanSubject = params.subject.replace(/[\r\n]+/g, " ").trim();
+  const transporter = getGmailTransporter(config);
+  try {
+    const info = await transporter.sendMail({
+      from: config.from,
+      to: recipient,
+      subject: cleanSubject,
+      html: params.html,
+      text: params.text
+    });
+    return { ok: true, messageId: info.messageId };
+  } catch (err) {
+    const described = describeGmailSmtpError(err);
+    return {
+      ok: false,
+      status: described.status,
+      isAuthError: described.isAuthError,
+      message: described.message
+    };
+  }
+}
+
+// server/remindersDb.ts
+import { Pool } from "pg";
+var pool = null;
+var cachedPoolUrl = null;
+var schemaReadyPromise = null;
+function getRemindersDbUrl() {
+  const raw = (process.env.REMINDERS_DATABASE_URL || process.env.DATABASE_URL || "").trim();
+  return raw || null;
+}
+function isRemindersDbConfigured() {
+  return getRemindersDbUrl() !== null;
+}
+function validateRemindersDbUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "REMINDERS_DATABASE_URL is empty." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      valid: false,
+      reason: "REMINDERS_DATABASE_URL is not a valid postgresql:// connection string."
+    };
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    return {
+      valid: false,
+      reason: `REMINDERS_DATABASE_URL must start with postgresql:// or postgres:// (found ${parsed.protocol}).`
+    };
+  }
+  if (!parsed.hostname) {
+    return {
+      valid: false,
+      reason: "REMINDERS_DATABASE_URL is missing a database host."
+    };
+  }
+  return { valid: true };
+}
+function describeRemindersDbError(err) {
+  const parts = [];
+  if (err && typeof err === "object") {
+    const anyErr = err;
+    if (anyErr.code) parts.push(String(anyErr.code));
+    if (anyErr.message) parts.push(String(anyErr.message));
+    if (Array.isArray(anyErr.errors)) {
+      for (const inner of anyErr.errors) {
+        if (inner && typeof inner === "object") {
+          const iErr = inner;
+          if (iErr.code) parts.push(String(iErr.code));
+          if (iErr.message) parts.push(String(iErr.message));
+        }
+      }
+    }
+  } else if (err) {
+    parts.push(String(err));
+  }
+  const combined = parts.join(" ");
+  const lower = combined.toLowerCase();
+  if (combined.includes("ETIMEDOUT") || combined.includes("ECONNREFUSED") || combined.includes("ENOTFOUND") || lower.includes("connection timeout") || lower.includes("timed out")) {
+    return "Could not reach your reminders Postgres database (connection timed out). In Supabase, use the Session Pooler URI (aws-0-...pooler.supabase.com) instead of the direct db. host or https:// project URL, or use Neon\u2019s connection string.";
+  }
+  if (combined.includes("password authentication failed") || combined.includes("28P01")) {
+    return "Reminders database rejected the username or password. Double-check REMINDERS_DATABASE_URL in Secrets.";
+  }
+  return parts.find((p) => p.trim().length > 0) || "Could not connect to the reminders database.";
+}
+function getRemindersPoolResult() {
+  const url = getRemindersDbUrl();
+  if (!url) return { pool: null };
+  const validation = validateRemindersDbUrl(url);
+  if (!validation.valid) {
+    return { pool: null, error: validation.reason };
+  }
+  if (!pool || cachedPoolUrl !== url) {
+    if (pool && cachedPoolUrl !== url) {
+      void pool.end().catch(() => {
+      });
+      schemaReadyPromise = null;
+    }
+    cachedPoolUrl = url;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("sslmode=disable");
+    const nextPool = new Pool({
+      connectionString: url,
+      max: 5,
+      connectionTimeoutMillis: 6e3,
+      idleTimeoutMillis: 3e4,
+      ssl: isLocal ? false : { rejectUnauthorized: false }
+    });
+    nextPool.on("error", (err) => {
+      console.error("[reminders-db] Idle client error:", err.message);
+    });
+    pool = nextPool;
+  }
+  return { pool };
+}
+async function ensureRemindersSchema(dbPool) {
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      await dbPool.query(`
+        CREATE TABLE IF NOT EXISTS reminder_users (
+          user_id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          first_name TEXT NOT NULL DEFAULT 'Friend',
+          timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
+          reminders_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          unsubscribe_token TEXT NOT NULL UNIQUE,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS reminder_opportunities (
+          opportunity_id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          benefits TEXT NOT NULL DEFAULT '',
+          requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
+          completed_requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
+          application_url TEXT NOT NULL DEFAULT '',
+          deadline_at TIMESTAMPTZ,
+          status TEXT NOT NULL DEFAULT 'saved',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS scheduled_reminders (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          opportunity_id TEXT NOT NULL REFERENCES reminder_opportunities(opportunity_id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          send_at TIMESTAMPTZ NOT NULL,
+          local_send_date TEXT NOT NULL,
+          sent_at TIMESTAMPTZ,
+          cancelled_at TIMESTAMPTZ,
+          action_token TEXT NOT NULL UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS reminder_daily_sends (
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          local_date TEXT NOT NULL,
+          sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (user_id, local_date)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_due
+          ON scheduled_reminders (send_at)
+          WHERE sent_at IS NULL AND cancelled_at IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_opp
+          ON scheduled_reminders (opportunity_id);
+      `);
+    })().catch((err) => {
+      schemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return schemaReadyPromise;
+}
+
+// server/remindersService.ts
+function generateToken() {
+  return crypto.randomBytes(16).toString("hex");
+}
+function isCronSecretMatch(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function resolveAppBaseUrl(requestOrigin) {
+  const configured = (process.env.APP_URL || "").trim();
+  if (configured && configured !== "MY_APP_URL") {
+    return configured.replace(/\/+$/, "");
+  }
+  if (requestOrigin && requestOrigin.trim()) {
+    return requestOrigin.trim().replace(/\/+$/, "");
+  }
+  return "http://localhost:3000";
+}
+var testEmailRateLimits = /* @__PURE__ */ new Map();
+function isTestEmailRateLimited(uid) {
+  const now = Date.now();
+  const windowMs = 6e4;
+  const maxPerWindow = 5;
+  const recent = (testEmailRateLimits.get(uid) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxPerWindow) {
+    testEmailRateLimits.set(uid, recent);
+    return true;
+  }
+  recent.push(now);
+  testEmailRateLimits.set(uid, recent);
+  return false;
+}
+async function upsertUserRow(client, uid, email, firstName, timezone, remindersEnabled) {
+  const tz = resolveValidTimezone(timezone, "Africa/Lagos");
+  const unsubToken = generateToken();
+  const res = await client.query(
+    `INSERT INTO reminder_users (user_id, email, first_name, timezone, reminders_enabled, unsubscribe_token, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       email = EXCLUDED.email,
+       first_name = EXCLUDED.first_name,
+       timezone = EXCLUDED.timezone,
+       reminders_enabled = EXCLUDED.reminders_enabled,
+       updated_at = NOW()
+     RETURNING unsubscribe_token`,
+    [
+      uid,
+      email.slice(0, 200),
+      (firstName || "Friend").slice(0, 80),
+      tz,
+      remindersEnabled,
+      unsubToken
+    ]
+  );
+  return res.rows[0].unsubscribe_token;
+}
+async function handleSyncReminders(user, body) {
+  if (!isRemindersDbConfigured()) {
+    return { status: 200, payload: { ok: true, dbConfigured: false } };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    console.warn("[reminders] Invalid DB config:", configError);
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        message: configError || "Invalid REMINDERS_DATABASE_URL."
+      }
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const userEmail = (body.user?.email || user.email || `${user.uid}@users.oyaapply.local`).trim();
+    const userFirstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || userEmail.split("@")[0] || "Friend").trim();
+    const userTimezone = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
+    const remindersEnabled = typeof body.user?.remindersEnabled === "boolean" ? body.user.remindersEnabled : true;
+    if (body.action === "delete_account") {
+      await client.query("DELETE FROM reminder_users WHERE user_id = $1", [user.uid]);
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    await upsertUserRow(client, user.uid, userEmail, userFirstName, userTimezone, remindersEnabled);
+    if (body.action === "sync_user") {
+      if (!remindersEnabled) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
+          [user.uid]
+        );
+      } else {
+        await client.query(
+          `UPDATE scheduled_reminders sr
+           SET cancelled_at = NULL, updated_at = NOW()
+           FROM reminder_opportunities o
+           WHERE sr.opportunity_id = o.opportunity_id
+             AND sr.user_id = $1
+             AND o.status = 'saved'
+             AND sr.sent_at IS NULL
+             AND sr.send_at > NOW()`,
+          [user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "delete_opportunity") {
+      const oppId = (body.opportunityId || "").trim();
+      if (oppId) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
+          [oppId, user.uid]
+        );
+        await client.query(
+          "DELETE FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+          [oppId, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "sync_checklist") {
+      const oppId = (body.opportunityId || "").trim();
+      const completed = Array.isArray(body.completedRequirements) ? body.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      if (oppId) {
+        await client.query(
+          `UPDATE reminder_opportunities
+           SET completed_requirements = $1::jsonb, updated_at = NOW()
+           WHERE opportunity_id = $2 AND user_id = $3`,
+          [JSON.stringify(completed), oppId, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "sync_opportunity" && body.opportunity?.id) {
+      const opp = body.opportunity;
+      const status = opp.status === "applied" || opp.status === "closed" ? opp.status : "saved";
+      const deadlineIso = opp.deadlineAt || null;
+      const reqs = Array.isArray(opp.requirements) ? opp.requirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      const completedReqs = Array.isArray(opp.completedRequirements) ? opp.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      const existingOpp = await client.query(
+        "SELECT deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+        [opp.id, user.uid]
+      );
+      const prevDeadlineIso = existingOpp.rows[0]?.deadline_at ? existingOpp.rows[0].deadline_at.toISOString() : null;
+      const deadlineChanged = existingOpp.rows.length === 0 || prevDeadlineIso !== deadlineIso;
+      await client.query(
+        `INSERT INTO reminder_opportunities
+          (opportunity_id, user_id, title, benefits, requirements, completed_requirements, application_url, deadline_at, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, NOW())
+         ON CONFLICT (opportunity_id) DO UPDATE SET
+           title = EXCLUDED.title,
+           benefits = EXCLUDED.benefits,
+           requirements = EXCLUDED.requirements,
+           completed_requirements = EXCLUDED.completed_requirements,
+           application_url = EXCLUDED.application_url,
+           deadline_at = EXCLUDED.deadline_at,
+           status = EXCLUDED.status,
+           updated_at = NOW()
+         WHERE reminder_opportunities.user_id = EXCLUDED.user_id`,
+        [
+          opp.id,
+          user.uid,
+          opp.title.slice(0, 200),
+          (opp.benefits || "").slice(0, 2e3),
+          JSON.stringify(reqs),
+          JSON.stringify(completedReqs),
+          (opp.applicationUrl || "").slice(0, 1e3),
+          deadlineIso,
+          status
+        ]
+      );
+      if (status === "applied") {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
+          [opp.id, user.uid]
+        );
+      } else if (deadlineChanged) {
+        await client.query(
+          `DELETE FROM scheduled_reminders
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
+          [opp.id, user.uid]
+        );
+        if (deadlineIso && status === "saved") {
+          const schedule = computeReminderSchedule(deadlineIso, userTimezone);
+          for (const slot of schedule.upcoming) {
+            const remId = `${opp.id}_${slot.kind}`;
+            await client.query(
+              `INSERT INTO scheduled_reminders
+                (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
+               VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
+               ON CONFLICT (id) DO UPDATE SET
+                 send_at = EXCLUDED.send_at,
+                 local_send_date = EXCLUDED.local_send_date,
+                 sent_at = NULL,
+                 cancelled_at = EXCLUDED.cancelled_at,
+                 updated_at = NOW()`,
+              [
+                remId,
+                user.uid,
+                opp.id,
+                slot.kind,
+                slot.sendAtIso,
+                slot.localDate,
+                remindersEnabled ? null : (/* @__PURE__ */ new Date()).toISOString(),
+                generateToken()
+              ]
+            );
+          }
+        }
+      } else if (status === "saved" && remindersEnabled) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NULL, updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND send_at > NOW()`,
+          [opp.id, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    await client.query("COMMIT");
+    return { status: 400, payload: { ok: false, message: "Unsupported sync action." } };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    const msg = describeRemindersDbError(err);
+    console.warn("[reminders] Sync skipped due to DB error:", msg);
+    return {
+      status: 200,
+      payload: { ok: false, dbConfigured: true, dbReachable: false, message: msg }
+    };
+  } finally {
+    client?.release();
+  }
+}
+async function handleGetAppliedUpdates(user) {
+  if (!isRemindersDbConfigured()) {
+    return {
+      status: 200,
+      payload: { ok: true, dbConfigured: false, appliedOpportunityIds: [] }
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        appliedOpportunityIds: [],
+        message: configError || "Invalid REMINDERS_DATABASE_URL."
+      }
+    };
+  }
+  try {
+    await ensureRemindersSchema(pool2);
+    const oppRes = await pool2.query(
+      `SELECT opportunity_id FROM reminder_opportunities WHERE user_id = $1 AND status = 'applied'`,
+      [user.uid]
+    );
+    const userRes = await pool2.query(
+      `SELECT reminders_enabled FROM reminder_users WHERE user_id = $1`,
+      [user.uid]
+    );
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        dbConfigured: true,
+        dbReachable: true,
+        appliedOpportunityIds: oppRes.rows.map((r) => r.opportunity_id),
+        remindersEnabled: userRes.rows[0]?.reminders_enabled
+      }
+    };
+  } catch (err) {
+    const msg = describeRemindersDbError(err);
+    console.warn("[reminders] Applied-updates check skipped due to DB error:", msg);
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        appliedOpportunityIds: [],
+        message: msg
+      }
+    };
+  }
+}
+async function handleSendDueReminders(cronSecretHeader, requestOrigin) {
+  if (!isCronSecretMatch(cronSecretHeader, process.env.CRON_SECRET)) {
+    return { status: 401, payload: { ok: false, message: "Unauthorized cron secret." } };
+  }
+  if (!getGmailSmtpConfig()) {
+    return {
+      status: 503,
+      payload: { ok: false, message: getMissingGmailConfigMessage() }
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: configError || "REMINDERS_DATABASE_URL is not configured."
+      }
+    };
+  }
+  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+  let client = null;
+  let emailsSent = 0;
+  let remindersMarkedSent = 0;
+  const failures = [];
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const dueRes = await client.query(
+      `SELECT
+         sr.id,
+         sr.user_id,
+         sr.opportunity_id,
+         sr.kind,
+         sr.send_at,
+         sr.action_token,
+         u.email,
+         u.first_name,
+         u.timezone,
+         u.unsubscribe_token,
+         o.title,
+         o.benefits,
+         o.requirements,
+         o.completed_requirements,
+         o.application_url,
+         o.deadline_at,
+         (
+           SELECT COUNT(*)::text
+           FROM scheduled_reminders sr_prev
+           WHERE sr_prev.opportunity_id = o.opportunity_id
+             AND sr_prev.sent_at IS NOT NULL
+         ) AS prior_sent_count
+       FROM scheduled_reminders sr
+       JOIN reminder_users u ON u.user_id = sr.user_id
+       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
+       WHERE sr.send_at <= NOW()
+         AND sr.sent_at IS NULL
+         AND sr.cancelled_at IS NULL
+         AND u.reminders_enabled = TRUE
+         AND o.status = 'saved'
+         AND (o.deadline_at IS NULL OR o.deadline_at > NOW())
+       ORDER BY o.deadline_at ASC NULLS LAST, sr.send_at ASC
+       FOR UPDATE OF sr SKIP LOCKED`
+    );
+    const byUser = /* @__PURE__ */ new Map();
+    for (const row of dueRes.rows) {
+      const list = byUser.get(row.user_id) || [];
+      list.push(row);
+      byUser.set(row.user_id, list);
+    }
+    for (const [userId, userRows] of byUser.entries()) {
+      const tz = resolveValidTimezone(userRows[0].timezone, "Africa/Lagos");
+      const localToday = DateTime3.now().setZone(tz).toISODate() || DateTime3.utc().toISODate();
+      const alreadyToday = await client.query(
+        "SELECT 1 FROM reminder_daily_sends WHERE user_id = $1 AND local_date = $2",
+        [userId, localToday]
+      );
+      if (alreadyToday.rows.length > 0) {
+        continue;
+      }
+      const oppMap = /* @__PURE__ */ new Map();
+      const allRowIds = userRows.map((r) => r.id);
+      for (const r of userRows) {
+        if (!oppMap.has(r.opportunity_id)) {
+          oppMap.set(r.opportunity_id, r);
+        }
+      }
+      const emailItems = Array.from(oppMap.values()).sort((a, b) => {
+        const ta = a.deadline_at ? a.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
+        const tb = b.deadline_at ? b.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
+        return ta - tb;
+      }).map((row) => ({
+        opportunityId: row.opportunity_id,
+        title: row.title,
+        benefits: row.benefits || "",
+        requirements: Array.isArray(row.requirements) ? row.requirements : [],
+        completedRequirements: Array.isArray(row.completed_requirements) ? row.completed_requirements : [],
+        isFirstEmailForOpportunity: Number(row.prior_sent_count || "0") === 0,
+        applicationUrl: row.application_url || "",
+        deadlineAtIso: row.deadline_at ? row.deadline_at.toISOString() : null,
+        actionToken: row.action_token
+      }));
+      const built = buildReminderEmail({
+        firstName: userRows[0].first_name,
+        timezone: tz,
+        items: emailItems,
+        appBaseUrl,
+        unsubscribeToken: userRows[0].unsubscribe_token
+      });
+      const sendResult = await sendEmailViaGmail({
+        to: userRows[0].email,
+        subject: built.subject,
+        html: built.html,
+        text: built.text
+      });
+      if (!sendResult.ok) {
+        failures.push({ userId, error: sendResult.message });
+        if (sendResult.isAuthError) {
+          await client.query("COMMIT");
+          return {
+            status: 502,
+            payload: {
+              ok: false,
+              message: sendResult.message,
+              emailsSent,
+              remindersMarkedSent,
+              failures
+            }
+          };
+        }
+        continue;
+      }
+      await client.query(
+        `INSERT INTO reminder_daily_sends (user_id, local_date, sent_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (user_id, local_date) DO NOTHING`,
+        [userId, localToday]
+      );
+      await client.query(
+        `UPDATE scheduled_reminders
+         SET sent_at = NOW(), updated_at = NOW()
+         WHERE id = ANY($1::text[])`,
+        [allRowIds]
+      );
+      emailsSent += 1;
+      remindersMarkedSent += allRowIds.length;
+    }
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        emailsSent,
+        remindersMarkedSent,
+        failures
+      }
+    };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    const msg = describeRemindersDbError(err);
+    return { status: 503, payload: { ok: false, message: msg } };
+  } finally {
+    client?.release();
+  }
+}
+async function isUserAdminInFirestore(idToken, uid) {
+  if (!idToken || !uid) return false;
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.projectId || !cfg.firestoreDatabaseId) return false;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${idToken}`
+      }
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return data.fields?.is_admin?.booleanValue === true;
+  } catch {
+    return false;
+  }
+}
+function validateTestReminderAccess(params) {
+  if (!params.isAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Only admin accounts can send test reminders."
+    };
+  }
+  const ownEmail = (params.userEmail || "").trim();
+  if (!isValidRecipientEmail(ownEmail)) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Your signed-in account does not have a valid email address."
+    };
+  }
+  const requested = (params.requestedToEmail || "").trim();
+  if (requested && requested.toLowerCase() !== ownEmail.toLowerCase()) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Test reminders can only be sent to your own signed-in email address."
+    };
+  }
+  return { ok: true, recipientEmail: ownEmail };
+}
+async function handleSendTestReminder(user, body, requestOrigin, idToken) {
+  const isAdmin = await isUserAdminInFirestore(idToken, user.uid);
+  const access = validateTestReminderAccess({
+    isAdmin,
+    userEmail: user.email,
+    requestedToEmail: body.toEmail
+  });
+  if (!access.ok) {
+    return {
+      status: access.status,
+      payload: {
+        ok: false,
+        message: access.message
+      }
+    };
+  }
+  if (!getGmailSmtpConfig()) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: getMissingGmailConfigMessage()
+      }
+    };
+  }
+  const recipientEmail = access.recipientEmail;
+  if (isTestEmailRateLimited(user.uid)) {
+    return {
+      status: 429,
+      payload: {
+        ok: false,
+        message: "Too many test emails sent. Wait a minute and try again."
+      }
+    };
+  }
+  const oppId = (body.opportunityId || body.opportunity?.id || "").trim();
+  if (!oppId) {
+    return { status: 400, payload: { ok: false, message: "Missing opportunityId." } };
+  }
+  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+  const sendWithoutDb = async (opportunity) => {
+    const tz = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
+    const firstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || user.email?.split("@")[0] || "Friend").trim();
+    const built = buildReminderEmail({
+      firstName,
+      timezone: tz,
+      items: [
+        {
+          opportunityId: opportunity.id || oppId,
+          title: opportunity.title,
+          benefits: opportunity.benefits || "",
+          requirements: Array.isArray(opportunity.requirements) ? opportunity.requirements : [],
+          completedRequirements: Array.isArray(opportunity.completedRequirements) ? opportunity.completedRequirements : [],
+          isFirstEmailForOpportunity: true,
+          applicationUrl: opportunity.applicationUrl || "",
+          deadlineAtIso: opportunity.deadlineAt || null,
+          actionToken: generateToken()
+        }
+      ],
+      appBaseUrl,
+      unsubscribeToken: generateToken()
+    });
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
+      subject: built.subject,
+      html: built.html,
+      text: built.text
+    });
+    if (!sendResult.ok) {
+      return {
+        status: sendResult.status,
+        payload: {
+          ok: false,
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message
+        }
+      };
+    }
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        sentTo: recipientEmail,
+        subject: built.subject
+      }
+    };
+  };
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
+    }
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: configError || "Reminders database is not connected yet \u2014 add REMINDERS_DATABASE_URL in Secrets."
+      }
+    };
+  }
+  let dbReachable = true;
+  if (body.opportunity) {
+    const syncRes = await handleSyncReminders(user, {
+      action: "sync_opportunity",
+      user: body.user,
+      opportunity: body.opportunity
+    });
+    if (syncRes.payload.ok === false && syncRes.payload.dbReachable === false) {
+      dbReachable = false;
+    }
+  }
+  if (!dbReachable && body.opportunity) {
+    return sendWithoutDb(body.opportunity);
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const userRowRes = await client.query(
+      "SELECT email, first_name, timezone, unsubscribe_token FROM reminder_users WHERE user_id = $1",
+      [user.uid]
+    );
+    const oppRowRes = await client.query(
+      "SELECT opportunity_id, title, benefits, requirements, completed_requirements, application_url, deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+      [oppId, user.uid]
+    );
+    if (userRowRes.rows.length === 0 || oppRowRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      if (body.opportunity) {
+        return sendWithoutDb(body.opportunity);
+      }
+      return { status: 404, payload: { ok: false, message: "Opportunity not found for reminder." } };
+    }
+    const userRow = userRowRes.rows[0];
+    const oppRow = oppRowRes.rows[0];
+    const nextRemRes = await client.query(
+      `SELECT id, kind, action_token
+       FROM scheduled_reminders
+       WHERE opportunity_id = $1
+         AND user_id = $2
+         AND sent_at IS NULL
+         AND cancelled_at IS NULL
+       ORDER BY send_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [oppId, user.uid]
+    );
+    const priorRes = await client.query(
+      "SELECT COUNT(*)::text AS count FROM scheduled_reminders WHERE opportunity_id = $1 AND sent_at IS NOT NULL",
+      [oppId]
+    );
+    const isFirst = Number(priorRes.rows[0]?.count || "0") === 0;
+    let actionToken = nextRemRes.rows[0]?.action_token;
+    let targetReminderId = nextRemRes.rows[0]?.id || null;
+    if (!actionToken) {
+      actionToken = generateToken();
+      const adhocId = `${oppId}_test_${Date.now()}`;
+      await client.query(
+        `INSERT INTO scheduled_reminders
+          (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
+         VALUES ($1, $2, $3, 'day_of', NOW(), $4, NULL, NULL, $5)`,
+        [
+          adhocId,
+          user.uid,
+          oppId,
+          DateTime3.now().setZone(resolveValidTimezone(userRow.timezone)).toISODate() || "2026-12-16",
+          actionToken
+        ]
+      );
+      targetReminderId = adhocId;
+    }
+    const built = buildReminderEmail({
+      firstName: userRow.first_name,
+      timezone: userRow.timezone,
+      items: [
+        {
+          opportunityId: oppRow.opportunity_id,
+          title: oppRow.title,
+          benefits: oppRow.benefits || "",
+          requirements: Array.isArray(oppRow.requirements) ? oppRow.requirements : [],
+          completedRequirements: Array.isArray(oppRow.completed_requirements) ? oppRow.completed_requirements : [],
+          isFirstEmailForOpportunity: isFirst,
+          applicationUrl: oppRow.application_url || "",
+          deadlineAtIso: oppRow.deadline_at ? oppRow.deadline_at.toISOString() : null,
+          actionToken
+        }
+      ],
+      appBaseUrl,
+      unsubscribeToken: userRow.unsubscribe_token
+    });
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
+      subject: built.subject,
+      html: built.html,
+      text: built.text
+    });
+    if (!sendResult.ok) {
+      await client.query("ROLLBACK");
+      return {
+        status: sendResult.status,
+        payload: {
+          ok: false,
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message
+        }
+      };
+    }
+    if (targetReminderId && recipientEmail.toLowerCase() === userRow.email.toLowerCase()) {
+      await client.query(
+        "UPDATE scheduled_reminders SET sent_at = NOW(), updated_at = NOW() WHERE id = $1",
+        [targetReminderId]
+      );
+    }
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        sentTo: recipientEmail,
+        subject: built.subject
+      }
+    };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
+    }
+    const msg = describeRemindersDbError(err);
+    return { status: 503, payload: { ok: false, message: msg } };
+  } finally {
+    client?.release();
+  }
+}
+async function handleAppliedByToken(token, requestOrigin) {
+  const appUrl = resolveAppBaseUrl(requestOrigin);
+  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
+    return {
+      status: 400,
+      html: buildActionPageHtml({
+        title: "Invalid link",
+        message: "This reminder link is invalid or incomplete.",
+        appUrl
+      })
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Reminders unavailable",
+        message: configError || "The reminders database is not connected yet.",
+        appUrl
+      })
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT sr.opportunity_id, sr.user_id, o.title
+       FROM scheduled_reminders sr
+       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
+       WHERE sr.action_token = $1
+       LIMIT 1`,
+      [token]
+    );
+    if (found.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return {
+        status: 404,
+        html: buildActionPageHtml({
+          title: "Link expired",
+          message: "We could not find that reminder anymore \u2014 it may have already been removed.",
+          appUrl
+        })
+      };
+    }
+    const { opportunity_id, user_id, title } = found.rows[0];
+    await client.query(
+      `UPDATE reminder_opportunities
+       SET status = 'applied', updated_at = NOW()
+       WHERE opportunity_id = $1 AND user_id = $2`,
+      [opportunity_id, user_id]
+    );
+    await client.query(
+      `UPDATE scheduled_reminders
+       SET cancelled_at = NOW(), updated_at = NOW()
+       WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
+      [opportunity_id, user_id]
+    );
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      html: buildActionPageHtml({
+        title: "Marked as applied!",
+        message: `Nice work. We stopped all remaining reminders for "${title}".`,
+        appUrl
+      })
+    };
+  } catch {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Something went wrong",
+        message: "Could not update your reminder right now. Please try again in the app.",
+        appUrl
+      })
+    };
+  } finally {
+    client?.release();
+  }
+}
+async function handleUnsubscribeByToken(token, requestOrigin) {
+  const appUrl = resolveAppBaseUrl(requestOrigin);
+  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
+    return {
+      status: 400,
+      html: buildActionPageHtml({
+        title: "Invalid unsubscribe link",
+        message: "This unsubscribe link is invalid or incomplete.",
+        appUrl
+      })
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Reminders unavailable",
+        message: configError || "The reminders database is not connected yet.",
+        appUrl
+      })
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const res = await client.query(
+      `UPDATE reminder_users
+       SET reminders_enabled = FALSE, updated_at = NOW()
+       WHERE unsubscribe_token = $1
+       RETURNING user_id`,
+      [token]
+    );
+    if (res.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return {
+        status: 404,
+        html: buildActionPageHtml({
+          title: "Link not found",
+          message: "We could not find an account matching this unsubscribe link.",
+          appUrl
+        })
+      };
+    }
+    await client.query(
+      `UPDATE scheduled_reminders
+       SET cancelled_at = NOW(), updated_at = NOW()
+       WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
+      [res.rows[0].user_id]
+    );
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      html: buildActionPageHtml({
+        title: "Unsubscribed from reminders",
+        message: "We turned off email reminders and cancelled all upcoming ones. You can turn them back on anytime in your Profile.",
+        appUrl
+      })
+    };
+  } catch {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Something went wrong",
+        message: "Could not update your reminder settings right now. Try again in your Profile.",
+        appUrl
+      })
+    };
+  } finally {
+    client?.release();
+  }
+}
+
+// server.ts
+function resolveRequestOrigin(req) {
+  const host = req.get("host");
+  if (!host) return "http://localhost:3000";
+  return `${req.protocol}://${host}`;
+}
+async function startServer() {
+  const app = express();
+  const port = Number(process.env.PORT) || 3e3;
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "10mb" }));
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true });
+  });
+  app.post("/api/extract", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const authHeader = req.headers.authorization;
+      const result = await handleExtractRequest(body, authHeader);
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[extract] Unhandled route error:", err);
+      res.status(500).json({ ok: false, message: "Could not read that post right now." });
+    }
+  });
+  app.post("/api/reminders/sync", async (req, res) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const user = token ? await verifyFirebaseUser(token) : null;
+      if (!user) {
+        res.status(401).json({ ok: false, message: "Sign in required." });
+        return;
+      }
+      const result = await handleSyncReminders(user, req.body || {});
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[reminders/sync] Unhandled route error:", err);
+      res.status(200).json({ ok: false, dbConfigured: true, dbReachable: false });
+    }
+  });
+  app.get("/api/reminders/applied-updates", async (req, res) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const user = token ? await verifyFirebaseUser(token) : null;
+      if (!user) {
+        res.status(401).json({ ok: false, message: "Sign in required." });
+        return;
+      }
+      const result = await handleGetAppliedUpdates(user);
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[reminders/applied-updates] Unhandled route error:", err);
+      res.status(200).json({ ok: false, dbConfigured: true, dbReachable: false, appliedOpportunityIds: [] });
+    }
+  });
+  app.post("/api/reminders/test", async (req, res) => {
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const user = token ? await verifyFirebaseUser(token) : null;
+      if (!user) {
+        res.status(401).json({ ok: false, message: "Sign in required." });
+        return;
+      }
+      const result = await handleSendTestReminder(
+        user,
+        req.body || {},
+        resolveRequestOrigin(req),
+        token ?? void 0
+      );
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[reminders/test] Unhandled route error:", err);
+      res.status(503).json({ ok: false, message: "Could not reach the reminders service right now." });
+    }
+  });
+  app.post("/api/send-reminders", async (req, res) => {
+    try {
+      const result = await handleSendDueReminders(
+        req.header("x-cron-secret"),
+        resolveRequestOrigin(req)
+      );
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[send-reminders] Unhandled route error:", err);
+      res.status(503).json({ ok: false, message: "Could not process due reminders right now." });
+    }
+  });
+  app.get("/api/applied", async (req, res) => {
+    try {
+      const token = typeof req.query.token === "string" ? req.query.token : "";
+      const result = await handleAppliedByToken(token, resolveRequestOrigin(req));
+      res.status(result.status).type("html").send(result.html);
+    } catch (err) {
+      console.error("[applied] Unhandled route error:", err);
+      res.status(503).type("text/plain").send("Could not update reminder right now.");
+    }
+  });
+  app.get("/api/unsubscribe", async (req, res) => {
+    try {
+      const token = typeof req.query.token === "string" ? req.query.token : "";
+      const result = await handleUnsubscribeByToken(token, resolveRequestOrigin(req));
+      res.status(result.status).type("html").send(result.html);
+    } catch (err) {
+      console.error("[unsubscribe] Unhandled route error:", err);
+      res.status(503).type("text/plain").send("Could not unsubscribe right now.");
+    }
+  });
+  app.use((err, _req, res, next) => {
+    if (err?.type === "entity.too.large" || err?.status === 413) {
+      res.status(413).json({
+        ok: false,
+        message: "Your screenshots are too large to upload (over 10 MB total). Remove one or use smaller images.",
+        error: err.message || "PayloadTooLargeError: request entity too large",
+        model: "gemini-4-hydrogen",
+        loggedByServer: false
+      });
+      return;
+    }
+    if (err instanceof SyntaxError && "body" in err) {
+      res.status(400).json({
+        ok: false,
+        message: "Could not read the uploaded request.",
+        error: err.message || "Invalid JSON body",
+        model: "gemini-4-hydrogen",
+        loggedByServer: false
+      });
+      return;
+    }
+    next(err);
+  });
+  if (process.env.NODE_ENV === "production") {
+    const distDir = path3.resolve(process.cwd(), "dist");
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path3.join(distDir, "index.html"));
+    });
+  } else {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa"
+    });
+    app.use(vite.middlewares);
+  }
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`Oya Apply server listening on http://0.0.0.0:${port}`);
+  });
+}
+startServer();
