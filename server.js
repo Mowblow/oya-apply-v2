@@ -1008,51 +1008,159 @@ function isPrivateOrBlockedHostname(hostname) {
 function htmlToPlainText(html) {
   return html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<noscript[\s\S]*?<\/noscript>/gi, " ").replace(/<svg[\s\S]*?<\/svg>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
 }
+var CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+function isBotCheckPage(text) {
+  const lower = text.toLowerCase();
+  return lower.includes("just a moment") || lower.includes("checking your browser") || lower.includes("captcha") || lower.includes("access denied");
+}
 async function fetchLinkText(rawUrl) {
   let parsed;
   try {
     parsed = new URL(rawUrl.trim());
   } catch {
-    return { ok: false, error: "Invalid URL format." };
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "Only http and https links are supported." };
-  }
-  if (isPrivateOrBlockedHostname(parsed.hostname)) {
-    return { ok: false, error: "That URL cannot be fetched." };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1e4);
-  try {
-    const res = await fetch(parsed.toString(), {
-      method: "GET",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
-      }
-    });
-    if (!res.ok) {
-      return { ok: false, error: `Link returned status ${res.status}.` };
-    }
-    const contentType = res.headers.get("content-type") || "";
-    const rawBody = await res.text();
-    const cleaned = contentType.includes("text/plain") ? rawBody.trim() : htmlToPlainText(rawBody);
-    if (cleaned.length < 300) {
-      return {
-        ok: false,
-        error: `Fetched page text too short (${cleaned.length} chars).`
-      };
-    }
-    return { ok: true, text: cleaned.slice(0, 14e3) };
-  } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : "Failed to fetch link."
+      error: "Invalid URL format.",
+      method: "none",
+      status: null,
+      textLength: 0,
+      directStatus: null,
+      directLength: 0,
+      readerStatus: null,
+      readerLength: 0
     };
-  } finally {
-    clearTimeout(timeout);
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: "Only http and https links are supported.",
+      method: "none",
+      status: null,
+      textLength: 0,
+      directStatus: null,
+      directLength: 0,
+      readerStatus: null,
+      readerLength: 0
+    };
+  }
+  if (isPrivateOrBlockedHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error: "That URL cannot be fetched.",
+      method: "none",
+      status: null,
+      textLength: 0,
+      directStatus: null,
+      directLength: 0,
+      readerStatus: null,
+      readerLength: 0
+    };
+  }
+  const targetUrl = parsed.toString();
+  let directStatus = null;
+  let directLength = 0;
+  let directReason = "";
+  const directController = new AbortController();
+  const directTimeout = setTimeout(() => directController.abort(), 8e3);
+  try {
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: directController.signal,
+      headers: {
+        "User-Agent": CHROME_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "en-NG,en;q=0.9"
+      }
+    });
+    directStatus = res.status;
+    if (res.status !== 200) {
+      directReason = `Direct fetch returned status ${res.status}.`;
+    } else {
+      const contentType = res.headers.get("content-type") || "";
+      const rawBody = await res.text();
+      const cleaned = contentType.includes("text/plain") ? rawBody.trim() : htmlToPlainText(rawBody);
+      directLength = cleaned.length;
+      if (cleaned.length < 300) {
+        directReason = `Direct page text too short (${cleaned.length} chars).`;
+      } else if (isBotCheckPage(cleaned)) {
+        directReason = "Direct fetch hit a bot-check page.";
+      } else {
+        return {
+          ok: true,
+          text: cleaned.slice(0, 14e3),
+          method: "direct",
+          status: directStatus,
+          textLength: directLength,
+          directStatus,
+          directLength,
+          readerStatus: null,
+          readerLength: 0
+        };
+      }
+    }
+  } catch (err) {
+    directReason = err instanceof Error ? err.message : "Direct fetch failed.";
+  } finally {
+    clearTimeout(directTimeout);
+  }
+  let readerStatus = null;
+  let readerLength = 0;
+  let readerReason = "";
+  const readerController = new AbortController();
+  const readerTimeout = setTimeout(() => readerController.abort(), 15e3);
+  try {
+    const readerUrl = `https://r.jina.ai/${targetUrl}`;
+    const res = await fetch(readerUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: readerController.signal,
+      headers: {
+        "User-Agent": CHROME_USER_AGENT,
+        Accept: "text/plain, text/markdown;q=0.9, */*;q=0.8",
+        "Accept-Language": "en-NG,en;q=0.9"
+      }
+    });
+    readerStatus = res.status;
+    if (res.status !== 200) {
+      readerReason = `Reader returned status ${res.status}.`;
+    } else {
+      const readerText = (await res.text()).trim();
+      readerLength = readerText.length;
+      if (readerText.length < 300) {
+        readerReason = `Reader text too short (${readerText.length} chars).`;
+      } else if (isBotCheckPage(readerText)) {
+        readerReason = "Reader returned a bot-check page.";
+      } else {
+        return {
+          ok: true,
+          text: readerText.slice(0, 14e3),
+          method: "reader",
+          status: readerStatus,
+          textLength: readerLength,
+          directStatus,
+          directLength,
+          readerStatus,
+          readerLength
+        };
+      }
+    }
+  } catch (err) {
+    readerReason = err instanceof Error ? err.message : "Reader fetch failed.";
+  } finally {
+    clearTimeout(readerTimeout);
+  }
+  return {
+    ok: false,
+    error: `direct=${directStatus ?? "err"}(${directLength}) ${directReason} | reader=${readerStatus ?? "err"}(${readerLength}) ${readerReason}`,
+    method: "none",
+    status: readerStatus ?? directStatus,
+    textLength: readerLength || directLength,
+    directStatus,
+    directLength,
+    readerStatus,
+    readerLength
+  };
 }
 var extractionResponseSchema = {
   type: Type.OBJECT,
@@ -1246,6 +1354,7 @@ async function handleExtractRequest(body, authHeader) {
   const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
   let textContent = (body.text || "").trim();
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+  let linkFetchMeta = null;
   if (inputType === "link") {
     const urlStr = (body.url || "").trim();
     if (!urlStr) {
@@ -1255,22 +1364,29 @@ async function handleExtractRequest(body, authHeader) {
       };
     }
     const fetched = await fetchLinkText(urlStr);
+    linkFetchMeta = `${fetched.method}:${fetched.status ?? "err"}:${fetched.textLength}`;
+    logExtractionEvent({
+      event: fetched.ok ? "link_fetch" : "link_fetch_failed",
+      inputType,
+      preferredProvider,
+      provider: initialProvider,
+      model: initialModel,
+      ok: fetched.ok,
+      status: fetched.status,
+      method: fetched.method,
+      textLength: fetched.textLength,
+      directStatus: fetched.directStatus,
+      directLength: fetched.directLength,
+      readerStatus: fetched.readerStatus,
+      readerLength: fetched.readerLength
+    });
     if (!fetched.ok || !fetched.text) {
-      logExtractionEvent({
-        event: "link_fetch_failed",
-        inputType,
-        preferredProvider,
-        provider: initialProvider,
-        model: initialModel,
-        ok: false,
-        status: 200
-      });
       if (bearerToken && verifiedUid) {
         await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
-          model: initialLogModel,
+          model: `${initialLogModel}|${linkFetchMeta}`.slice(0, 100),
           rawResponse: "",
           error: fetched.error || "Link fetch failed or too short."
         });
@@ -1582,7 +1698,7 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: logModel,
+        model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
         rawResponse: result.rawResponse,
         error: classified.logError
       });
@@ -1665,7 +1781,7 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
       idToken: bearerToken,
       userId: verifiedUid,
       inputType,
-      model: logModel,
+      model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
       rawResponse,
       error: null
     });
