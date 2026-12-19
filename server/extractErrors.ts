@@ -38,6 +38,21 @@ export function classifyExtractionError(err: unknown): ClassifiedExtractionError
   }
 
   if (
+    statusFromErr === 503 ||
+    lower.includes('503') ||
+    lower.includes('service unavailable') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand')
+  ) {
+    return {
+      status: 503,
+      userMessage: 'Our reading service is busy, try again in a minute',
+      logError: rawMessage.slice(0, 1900),
+    };
+  }
+
+  if (
     statusFromErr === 429 ||
     lower.includes('429') ||
     lower.includes('resource_exhausted') ||
@@ -47,7 +62,7 @@ export function classifyExtractionError(err: unknown): ClassifiedExtractionError
   ) {
     return {
       status: 429,
-      userMessage: 'Too many requests right now (rate limit). Wait a few seconds and try again.',
+      userMessage: 'Our reading service is busy, try again in a minute',
       logError: rawMessage.slice(0, 1900),
     };
   }

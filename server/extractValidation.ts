@@ -231,9 +231,25 @@ export async function executeExtractionWithFallback(params: {
     model: string,
     correctionHint?: string
   ) => Promise<string>;
+  onAttempt?: (info: {
+    provider: AiProvider;
+    model: string;
+    attempt: number;
+    fallbackUsed: boolean;
+    ok: boolean;
+    kind?: 'schema' | 'provider_error';
+    status?: number;
+  }) => void;
 }): Promise<OrchestratedExtractionResult> {
-  const { preferredProvider, hasGroqKey, hasGeminiKey, groqModel, geminiModel, callProvider } =
-    params;
+  const {
+    preferredProvider,
+    hasGroqKey,
+    hasGeminiKey,
+    groqModel,
+    geminiModel,
+    callProvider,
+    onAttempt,
+  } = params;
 
   let attempts = 0;
 
@@ -250,6 +266,22 @@ export async function executeExtractionWithFallback(params: {
       try {
         lastRaw = (await callProvider(provider, model, correctionHint)).trim();
       } catch (err) {
+        const status =
+          typeof err === 'object' &&
+          err !== null &&
+          'status' in err &&
+          typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : undefined;
+        onAttempt?.({
+          provider,
+          model,
+          attempt: attempts,
+          fallbackUsed,
+          ok: false,
+          kind: 'provider_error',
+          status,
+        });
         return {
           ok: false,
           kind: 'provider_error',
@@ -262,6 +294,13 @@ export async function executeExtractionWithFallback(params: {
 
       const validated = parseAndValidateExtractionJson(lastRaw);
       if (validated.ok) {
+        onAttempt?.({
+          provider,
+          model,
+          attempt: attempts,
+          fallbackUsed,
+          ok: true,
+        });
         return {
           ok: true,
           provider,
@@ -272,6 +311,15 @@ export async function executeExtractionWithFallback(params: {
           fallbackUsed,
         };
       }
+
+      onAttempt?.({
+        provider,
+        model,
+        attempt: attempts,
+        fallbackUsed,
+        ok: false,
+        kind: 'schema',
+      });
 
       if (i === 0) {
         correctionHint = `Your previous response did not match the required JSON schema (${validated.error}). Return ONLY a valid JSON object matching the exact schema.`;

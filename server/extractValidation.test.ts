@@ -213,3 +213,132 @@ test('executeExtractionWithFallback falls back to Gemini when GROQ_API_KEY is mi
   assert.equal(res.ok, true);
   assert.deepEqual(calls, [`gemini:${GEMINI_MODEL}`]);
 });
+
+test('executeExtractionWithFallback reports every attempt via onAttempt', async () => {
+  const attempts: Array<{ provider: string; model: string; ok: boolean; fallbackUsed: boolean }> =
+    [];
+  const res = await executeExtractionWithFallback({
+    preferredProvider: 'groq',
+    hasGroqKey: true,
+    hasGeminiKey: true,
+    groqModel: GROQ_TEXT_MODEL,
+    geminiModel: GEMINI_MODEL,
+    callProvider: async (provider) => {
+      if (provider === 'groq') {
+        const err = new Error('rate limited') as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+      const err = new Error('Service unavailable') as Error & { status?: number };
+      err.status = 503;
+      throw err;
+    },
+    onAttempt: (info) => {
+      attempts.push({
+        provider: info.provider,
+        model: info.model,
+        ok: info.ok,
+        fallbackUsed: info.fallbackUsed,
+      });
+    },
+  });
+
+  assert.equal(res.ok, false);
+  assert.deepEqual(attempts, [
+    { provider: 'groq', model: GROQ_TEXT_MODEL, ok: false, fallbackUsed: false },
+    { provider: 'gemini', model: GEMINI_MODEL, ok: false, fallbackUsed: true },
+  ]);
+});
+
+test('handleExtractRequest routes text, link, and screenshot through Groq without GEMINI_API_KEY', async () => {
+  const { handleExtractRequest } = await import('./extract.ts');
+  const prevProvider = process.env.AI_PROVIDER;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.AI_PROVIDER = 'groq';
+  process.env.GROQ_API_KEY = 'gsk_test_only';
+  delete process.env.GEMINI_API_KEY;
+
+  const groqRequests: Array<{ url: string; model: string; hasImage: boolean }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === 'https://api.groq.com/openai/v1/chat/completions') {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        model: string;
+        response_format?: { type: string };
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      assert.equal(body.response_format?.type, 'json_object');
+      const userContent = body.messages[1]?.content;
+      const hasImage =
+        Array.isArray(userContent) &&
+        userContent.some((part) => (part as { type?: string }).type === 'image_url');
+      groqRequests.push({ url, model: body.model, hasImage });
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: VALID_JSON } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('https://opportunities.example.org/')) {
+      return new Response(`<html><body><p>${'Scholarship details. '.repeat(25)}</p></body></html>`, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const textRes = await handleExtractRequest({
+      inputType: 'text',
+      text: 'Bright Futures Scholarship deadline 31 December 2026 for Nigerian undergraduates.',
+    });
+    assert.equal(textRes.status, 200);
+    assert.equal(textRes.payload.ok, true);
+    assert.equal(textRes.payload.provider, 'groq');
+    assert.equal(textRes.payload.model, `groq:${GROQ_TEXT_MODEL}`);
+
+    const linkRes = await handleExtractRequest({
+      inputType: 'link',
+      url: 'https://opportunities.example.org/bright-futures',
+    });
+    assert.equal(linkRes.status, 200);
+    assert.equal(linkRes.payload.ok, true);
+    assert.equal(linkRes.payload.provider, 'groq');
+    assert.equal(linkRes.payload.model, `groq:${GROQ_TEXT_MODEL}`);
+
+    const imgRes = await handleExtractRequest({
+      inputType: 'screenshot',
+      images: [{ mimeType: 'image/png', data: 'aGVsbG8=' }],
+    });
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.payload.ok, true);
+    assert.equal(imgRes.payload.provider, 'groq');
+    assert.equal(imgRes.payload.model, `groq:${GROQ_VISION_MODEL}`);
+
+    assert.deepEqual(groqRequests, [
+      { url: 'https://api.groq.com/openai/v1/chat/completions', model: GROQ_TEXT_MODEL, hasImage: false },
+      { url: 'https://api.groq.com/openai/v1/chat/completions', model: GROQ_TEXT_MODEL, hasImage: false },
+      { url: 'https://api.groq.com/openai/v1/chat/completions', model: GROQ_VISION_MODEL, hasImage: true },
+    ]);
+
+    delete process.env.GROQ_API_KEY;
+    const missingKeyRes = await handleExtractRequest({
+      inputType: 'text',
+      text: 'Bright Futures Scholarship deadline 31 December 2026 for Nigerian undergraduates.',
+    });
+    assert.equal(missingKeyRes.status, 500);
+    assert.equal(missingKeyRes.payload.ok, false);
+    assert.equal(missingKeyRes.payload.message, 'GROQ_API_KEY is not configured on the server.');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevProvider === undefined) delete process.env.AI_PROVIDER;
+    else process.env.AI_PROVIDER = prevProvider;
+    if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevGroq;
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+  }
+});

@@ -567,10 +567,17 @@ function classifyExtractionError(err) {
       logError: rawMessage.slice(0, 1900)
     };
   }
+  if (statusFromErr === 503 || lower.includes("503") || lower.includes("service unavailable") || lower.includes("unavailable") || lower.includes("overloaded") || lower.includes("high demand")) {
+    return {
+      status: 503,
+      userMessage: "Our reading service is busy, try again in a minute",
+      logError: rawMessage.slice(0, 1900)
+    };
+  }
   if (statusFromErr === 429 || lower.includes("429") || lower.includes("resource_exhausted") || lower.includes("rate limit") || lower.includes("quota") || lower.includes("too many requests")) {
     return {
       status: 429,
-      userMessage: "Too many requests right now (rate limit). Wait a few seconds and try again.",
+      userMessage: "Our reading service is busy, try again in a minute",
       logError: rawMessage.slice(0, 1900)
     };
   }
@@ -757,7 +764,15 @@ function parseAndValidateExtractionJson(rawText) {
   };
 }
 async function executeExtractionWithFallback(params) {
-  const { preferredProvider, hasGroqKey, hasGeminiKey, groqModel, geminiModel, callProvider } = params;
+  const {
+    preferredProvider,
+    hasGroqKey,
+    hasGeminiKey,
+    groqModel,
+    geminiModel,
+    callProvider,
+    onAttempt
+  } = params;
   let attempts = 0;
   const attemptProvider = async (provider, model, fallbackUsed) => {
     let lastRaw = "";
@@ -767,6 +782,16 @@ async function executeExtractionWithFallback(params) {
       try {
         lastRaw = (await callProvider(provider, model, correctionHint)).trim();
       } catch (err) {
+        const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : void 0;
+        onAttempt?.({
+          provider,
+          model,
+          attempt: attempts,
+          fallbackUsed,
+          ok: false,
+          kind: "provider_error",
+          status
+        });
         return {
           ok: false,
           kind: "provider_error",
@@ -778,6 +803,13 @@ async function executeExtractionWithFallback(params) {
       }
       const validated = parseAndValidateExtractionJson(lastRaw);
       if (validated.ok) {
+        onAttempt?.({
+          provider,
+          model,
+          attempt: attempts,
+          fallbackUsed,
+          ok: true
+        });
         return {
           ok: true,
           provider,
@@ -788,6 +820,14 @@ async function executeExtractionWithFallback(params) {
           fallbackUsed
         };
       }
+      onAttempt?.({
+        provider,
+        model,
+        attempt: attempts,
+        fallbackUsed,
+        ok: false,
+        kind: "schema"
+      });
       if (i === 0) {
         correctionHint = `Your previous response did not match the required JSON schema (${validated.error}). Return ONLY a valid JSON object matching the exact schema.`;
       } else {
@@ -871,10 +911,12 @@ var GROQ_SCHEMA_GUIDE = `Return ONLY a JSON object matching this exact schema (n
   "missing": string[]
 }`;
 var cachedAi = null;
-function getAiClient() {
-  if (!cachedAi) {
+var cachedAiKey = null;
+function getAiClient(apiKey) {
+  if (!cachedAi || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
     cachedAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build"
@@ -883,6 +925,9 @@ function getAiClient() {
     });
   }
   return cachedAi;
+}
+function logExtractionEvent(info) {
+  console.info("[extract]", info);
 }
 var cachedFbConfig2 = null;
 function getFirebaseConfig2() {
@@ -1141,6 +1186,13 @@ async function handleExtractRequest(body, authHeader) {
   const todayDate = body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate) ? body.todayDate : DateTime2.now().setZone(userTimezone).toISODate() || "2026-12-14";
   const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
   const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
+  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const groqApiKey = (process.env.GROQ_API_KEY || "").trim();
+  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const groqModel = getGroqModelForInput(inputType);
+  const initialProvider = preferredProvider === "groq" && !groqApiKey && geminiApiKey ? "gemini" : preferredProvider;
+  const initialModel = initialProvider === "groq" ? groqModel : GEMINI_MODEL;
+  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
   let textContent = (body.text || "").trim();
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
   if (inputType === "link") {
@@ -1153,12 +1205,21 @@ async function handleExtractRequest(body, authHeader) {
     }
     const fetched = await fetchLinkText(urlStr);
     if (!fetched.ok || !fetched.text) {
+      logExtractionEvent({
+        event: "link_fetch_failed",
+        inputType,
+        preferredProvider,
+        provider: initialProvider,
+        model: initialModel,
+        ok: false,
+        status: 200
+      });
       if (bearerToken && verifiedUid) {
         await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
-          model: GEMINI_MODEL,
+          model: initialLogModel,
           rawResponse: "",
           error: fetched.error || "Link fetch failed or too short."
         });
@@ -1169,7 +1230,8 @@ async function handleExtractRequest(body, authHeader) {
           ok: false,
           fallbackToText: true,
           message: "We couldn't read enough text from that link. Please copy the post and paste it in the Text tab.",
-          model: GEMINI_MODEL,
+          provider: initialProvider,
+          model: initialLogModel,
           rawResponse: ""
         }
       };
@@ -1195,7 +1257,8 @@ ${fetched.text}`;
           ok: false,
           message: "Add at least 1 screenshot image (up to 3) before reading.",
           error: "No screenshot images attached",
-          model: GEMINI_MODEL
+          provider: initialProvider,
+          model: initialLogModel
         }
       };
     }
@@ -1205,13 +1268,22 @@ ${fetched.text}`;
     );
     if (totalBase64Bytes > 10 * 1024 * 1024) {
       const errMsg = "Total screenshot payload exceeds 10 MB limit";
+      logExtractionEvent({
+        event: "payload_too_large",
+        inputType,
+        preferredProvider,
+        provider: initialProvider,
+        model: initialModel,
+        ok: false,
+        status: 413
+      });
       let loggedByServer2 = false;
       if (bearerToken && verifiedUid) {
         loggedByServer2 = await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
-          model: GEMINI_MODEL,
+          model: initialLogModel,
           rawResponse: "",
           error: errMsg
         });
@@ -1222,28 +1294,31 @@ ${fetched.text}`;
           ok: false,
           message: "Your screenshots are too large (over 10 MB). Remove one or try smaller images.",
           error: errMsg,
-          model: GEMINI_MODEL,
+          provider: initialProvider,
+          model: initialLogModel,
           loggedByServer: loggedByServer2
         }
       };
     }
   }
-  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
-  const groqApiKey = (process.env.GROQ_API_KEY || "").trim();
-  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const groqModel = getGroqModelForInput(inputType);
-  const initialProvider = preferredProvider === "groq" && !groqApiKey && geminiApiKey ? "gemini" : preferredProvider;
-  const initialModel = initialProvider === "groq" ? groqModel : GEMINI_MODEL;
-  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
-  if (!groqApiKey && !geminiApiKey) {
-    const errMsg = preferredProvider === "groq" ? "GROQ_API_KEY is not configured on the server (and no GEMINI_API_KEY fallback is set)." : "GEMINI_API_KEY is not configured on the server.";
+  if (preferredProvider === "groq" && !groqApiKey && !geminiApiKey) {
+    const errMsg = "GROQ_API_KEY is not configured on the server.";
+    logExtractionEvent({
+      event: "missing_key",
+      inputType,
+      preferredProvider,
+      provider: "groq",
+      model: groqModel,
+      ok: false,
+      status: 500
+    });
     let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
       loggedByServer2 = await writeExtractionLogViaRest({
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: initialLogModel,
+        model: formatExtractionLogModel("groq", groqModel),
         rawResponse: "",
         error: errMsg
       });
@@ -1252,16 +1327,25 @@ ${fetched.text}`;
       status: 500,
       payload: {
         ok: false,
-        message: "Reading service API key is not configured on the server.",
+        message: "GROQ_API_KEY is not configured on the server.",
         error: errMsg,
-        provider: initialProvider,
-        model: initialLogModel,
+        provider: "groq",
+        model: formatExtractionLogModel("groq", groqModel),
         loggedByServer: loggedByServer2
       }
     };
   }
   if (preferredProvider === "gemini" && !geminiApiKey) {
     const errMsg = "GEMINI_API_KEY is not configured on the server.";
+    logExtractionEvent({
+      event: "missing_key",
+      inputType,
+      preferredProvider,
+      provider: "gemini",
+      model: GEMINI_MODEL,
+      ok: false,
+      status: 500
+    });
     let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
       loggedByServer2 = await writeExtractionLogViaRest({
@@ -1277,7 +1361,7 @@ ${fetched.text}`;
       status: 500,
       payload: {
         ok: false,
-        message: "Gemini API key is not configured on the server.",
+        message: "GEMINI_API_KEY is not configured on the server.",
         error: errMsg,
         provider: "gemini",
         model: formatExtractionLogModel("gemini", GEMINI_MODEL),
@@ -1392,7 +1476,7 @@ ${GROQ_SCHEMA_GUIDE}` },
     return String(data?.choices?.[0]?.message?.content ?? "").trim();
   };
   const callGemini = async (model, correctionHint) => {
-    const ai = getAiClient();
+    const ai = getAiClient(geminiApiKey);
     const requestParts = correctionHint ? [...parts, { text: correctionHint }] : parts;
     const response = await ai.models.generateContent({
       model,
@@ -1411,7 +1495,19 @@ ${GROQ_SCHEMA_GUIDE}` },
     hasGeminiKey: Boolean(geminiApiKey),
     groqModel,
     geminiModel: GEMINI_MODEL,
-    callProvider: (provider, model, correctionHint) => provider === "groq" ? callGroq(model, correctionHint) : callGemini(model, correctionHint)
+    callProvider: (provider, model, correctionHint) => provider === "groq" ? callGroq(model, correctionHint) : callGemini(model, correctionHint),
+    onAttempt: (info) => logExtractionEvent({
+      event: "attempt",
+      inputType,
+      preferredProvider,
+      provider: info.provider,
+      model: info.model,
+      attempt: info.attempt,
+      fallbackUsed: info.fallbackUsed,
+      ok: info.ok,
+      status: info.status,
+      kind: info.kind
+    })
   });
   const logModel = formatExtractionLogModel(result.provider, result.model);
   if (!result.ok) {

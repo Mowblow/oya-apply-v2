@@ -50,10 +50,12 @@ const GROQ_SCHEMA_GUIDE = `Return ONLY a JSON object matching this exact schema 
 }`;
 
 let cachedAi: GoogleGenAI | null = null;
-function getAiClient(): GoogleGenAI {
-  if (!cachedAi) {
+let cachedAiKey: string | null = null;
+function getAiClient(apiKey: string): GoogleGenAI {
+  if (!cachedAi || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
     cachedAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey,
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -62,6 +64,21 @@ function getAiClient(): GoogleGenAI {
     });
   }
   return cachedAi;
+}
+
+function logExtractionEvent(info: {
+  event: string;
+  inputType: SourceType;
+  preferredProvider: AiProvider;
+  provider: AiProvider;
+  model: string;
+  fallbackUsed?: boolean;
+  ok: boolean;
+  status?: number;
+  attempt?: number;
+  kind?: string;
+}): void {
+  console.info('[extract]', info);
 }
 
 interface FirebaseAppletConfig {
@@ -398,6 +415,15 @@ export async function handleExtractRequest(
     authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
   const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
 
+  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
+  const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const groqModel = getGroqModelForInput(inputType);
+  const initialProvider: AiProvider =
+    preferredProvider === 'groq' && !groqApiKey && geminiApiKey ? 'gemini' : preferredProvider;
+  const initialModel = initialProvider === 'groq' ? groqModel : GEMINI_MODEL;
+  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
+
   let textContent = (body.text || '').trim();
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
 
@@ -411,12 +437,21 @@ export async function handleExtractRequest(
     }
     const fetched = await fetchLinkText(urlStr);
     if (!fetched.ok || !fetched.text) {
+      logExtractionEvent({
+        event: 'link_fetch_failed',
+        inputType,
+        preferredProvider,
+        provider: initialProvider,
+        model: initialModel,
+        ok: false,
+        status: 200,
+      });
       if (bearerToken && verifiedUid) {
         await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
-          model: GEMINI_MODEL,
+          model: initialLogModel,
           rawResponse: '',
           error: fetched.error || 'Link fetch failed or too short.',
         });
@@ -428,7 +463,8 @@ export async function handleExtractRequest(
           fallbackToText: true,
           message:
             "We couldn't read enough text from that link. Please copy the post and paste it in the Text tab.",
-          model: GEMINI_MODEL,
+          provider: initialProvider,
+          model: initialLogModel,
           rawResponse: '',
         },
       };
@@ -454,7 +490,8 @@ export async function handleExtractRequest(
           ok: false,
           message: 'Add at least 1 screenshot image (up to 3) before reading.',
           error: 'No screenshot images attached',
-          model: GEMINI_MODEL,
+          provider: initialProvider,
+          model: initialLogModel,
         },
       };
     }
@@ -465,13 +502,22 @@ export async function handleExtractRequest(
     );
     if (totalBase64Bytes > 10 * 1024 * 1024) {
       const errMsg = 'Total screenshot payload exceeds 10 MB limit';
+      logExtractionEvent({
+        event: 'payload_too_large',
+        inputType,
+        preferredProvider,
+        provider: initialProvider,
+        model: initialModel,
+        ok: false,
+        status: 413,
+      });
       let loggedByServer = false;
       if (bearerToken && verifiedUid) {
         loggedByServer = await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
-          model: GEMINI_MODEL,
+          model: initialLogModel,
           rawResponse: '',
           error: errMsg,
         });
@@ -482,34 +528,32 @@ export async function handleExtractRequest(
           ok: false,
           message: 'Your screenshots are too large (over 10 MB). Remove one or try smaller images.',
           error: errMsg,
-          model: GEMINI_MODEL,
+          provider: initialProvider,
+          model: initialLogModel,
           loggedByServer,
         },
       };
     }
   }
 
-  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
-  const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
-  const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const groqModel = getGroqModelForInput(inputType);
-  const initialProvider: AiProvider =
-    preferredProvider === 'groq' && !groqApiKey && geminiApiKey ? 'gemini' : preferredProvider;
-  const initialModel = initialProvider === 'groq' ? groqModel : GEMINI_MODEL;
-  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
-
-  if (!groqApiKey && !geminiApiKey) {
-    const errMsg =
-      preferredProvider === 'groq'
-        ? 'GROQ_API_KEY is not configured on the server (and no GEMINI_API_KEY fallback is set).'
-        : 'GEMINI_API_KEY is not configured on the server.';
+  if (preferredProvider === 'groq' && !groqApiKey && !geminiApiKey) {
+    const errMsg = 'GROQ_API_KEY is not configured on the server.';
+    logExtractionEvent({
+      event: 'missing_key',
+      inputType,
+      preferredProvider,
+      provider: 'groq',
+      model: groqModel,
+      ok: false,
+      status: 500,
+    });
     let loggedByServer = false;
     if (bearerToken && verifiedUid) {
       loggedByServer = await writeExtractionLogViaRest({
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: initialLogModel,
+        model: formatExtractionLogModel('groq', groqModel),
         rawResponse: '',
         error: errMsg,
       });
@@ -518,10 +562,10 @@ export async function handleExtractRequest(
       status: 500,
       payload: {
         ok: false,
-        message: 'Reading service API key is not configured on the server.',
+        message: 'GROQ_API_KEY is not configured on the server.',
         error: errMsg,
-        provider: initialProvider,
-        model: initialLogModel,
+        provider: 'groq',
+        model: formatExtractionLogModel('groq', groqModel),
         loggedByServer,
       },
     };
@@ -529,6 +573,15 @@ export async function handleExtractRequest(
 
   if (preferredProvider === 'gemini' && !geminiApiKey) {
     const errMsg = 'GEMINI_API_KEY is not configured on the server.';
+    logExtractionEvent({
+      event: 'missing_key',
+      inputType,
+      preferredProvider,
+      provider: 'gemini',
+      model: GEMINI_MODEL,
+      ok: false,
+      status: 500,
+    });
     let loggedByServer = false;
     if (bearerToken && verifiedUid) {
       loggedByServer = await writeExtractionLogViaRest({
@@ -544,7 +597,7 @@ export async function handleExtractRequest(
       status: 500,
       payload: {
         ok: false,
-        message: 'Gemini API key is not configured on the server.',
+        message: 'GEMINI_API_KEY is not configured on the server.',
         error: errMsg,
         provider: 'gemini',
         model: formatExtractionLogModel('gemini', GEMINI_MODEL),
@@ -676,7 +729,7 @@ export async function handleExtractRequest(
   };
 
   const callGemini = async (model: string, correctionHint?: string): Promise<string> => {
-    const ai = getAiClient();
+    const ai = getAiClient(geminiApiKey);
     const requestParts = correctionHint ? [...parts, { text: correctionHint }] : parts;
     const response = await ai.models.generateContent({
       model,
@@ -700,6 +753,19 @@ export async function handleExtractRequest(
       provider === 'groq'
         ? callGroq(model, correctionHint)
         : callGemini(model, correctionHint),
+    onAttempt: (info) =>
+      logExtractionEvent({
+        event: 'attempt',
+        inputType,
+        preferredProvider,
+        provider: info.provider,
+        model: info.model,
+        attempt: info.attempt,
+        fallbackUsed: info.fallbackUsed,
+        ok: info.ok,
+        status: info.status,
+        kind: info.kind,
+      }),
   });
 
   const logModel = formatExtractionLogModel(result.provider, result.model);

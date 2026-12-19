@@ -8,10 +8,25 @@ test('classifyExtractionError detects payload too large errors', () => {
   assert.match(res.userMessage, /too large/i);
 });
 
-test('classifyExtractionError detects rate limit errors', () => {
+test('classifyExtractionError detects rate limit errors with busy message', () => {
   const res = classifyExtractionError(new Error('429 RESOURCE_EXHAUSTED: Quota exceeded'));
   assert.equal(res.status, 429);
-  assert.match(res.userMessage, /rate limit/i);
+  assert.equal(res.userMessage, 'Our reading service is busy, try again in a minute');
+});
+
+test('classifyExtractionError detects 503 unavailable errors with busy message', () => {
+  const resByStatus = classifyExtractionError({
+    status: 503,
+    message: 'This model is currently experiencing high demand.',
+  });
+  assert.equal(resByStatus.status, 503);
+  assert.equal(resByStatus.userMessage, 'Our reading service is busy, try again in a minute');
+
+  const resByText = classifyExtractionError(
+    new Error('{"error":{"code":503,"status":"UNAVAILABLE","message":"overloaded"}}')
+  );
+  assert.equal(resByText.status, 503);
+  assert.equal(resByText.userMessage, 'Our reading service is busy, try again in a minute');
 });
 
 test('classifyExtractionError detects unreadable image errors', () => {
