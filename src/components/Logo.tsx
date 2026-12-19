@@ -1,53 +1,25 @@
-import { useState } from 'react';
+export type LogoSize = 'topbar' | 'sidebar' | 'footer' | 'auth' | 'header' | 'sm' | 'md' | 'lg';
 
-export function Logo({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
-  const [imgFailed, setImgFailed] = useState(false);
+const LOGO_HEIGHT_CLASS: Record<LogoSize, string> = {
+  topbar: 'h-[28px]',
+  sidebar: 'h-[32px]',
+  footer: 'h-[34px]',
+  auth: 'h-[36px]',
+  header: 'h-[44px]',
+  sm: 'h-[28px]',
+  md: 'h-[34px]',
+  lg: 'h-[44px]',
+};
 
-  const heightClass =
-    size === 'sm' ? 'h-8' : size === 'lg' ? 'h-12' : 'h-9';
-
-  const wordmarkTextClass =
-    size === 'sm' ? 'text-[22px]' : size === 'lg' ? 'text-[34px]' : 'text-[25px]';
-
-  const swooshClass =
-    size === 'sm' ? 'w-24 h-2' : size === 'lg' ? 'w-36 h-3' : 'w-28 h-2.5';
-
-  const wordmark = (
-    <span className="inline-flex flex-col items-start select-none shrink-0" role="img" aria-label="Oya Apply">
-      <span className={`font-heading italic ${wordmarkTextClass} leading-none tracking-tight`}>
-        <span className="text-[#f06543]">oya </span>
-        <span className="text-[#246eb9] dark:text-[#5a9ef0]">apply</span>
-      </span>
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 150 14"
-        className={`${swooshClass} mt-0.5 block`}
-        fill="none"
-      >
-        <path
-          d="M4 5.5C40 12.5 98 12 145 3"
-          stroke="#38b038"
-          strokeWidth="4.5"
-          strokeLinecap="round"
-        />
-      </svg>
-    </span>
-  );
-
-  if (imgFailed) {
-    return wordmark;
-  }
+export function Logo({ size = 'md', className = '' }: { size?: LogoSize; className?: string }) {
+  const heightClass = LOGO_HEIGHT_CLASS[size];
 
   return (
-    <span className="inline-flex items-center shrink-0">
-      <img
-        src="/assets/aistudio/1797238060213_3db93dbd.jpg"
-        alt="Oya Apply"
-        referrerPolicy="no-referrer"
-        onError={() => setImgFailed(true)}
-        className={`${heightClass} w-auto object-contain brightness-[1.04] contrast-[1.06] mix-blend-multiply select-none dark:hidden`}
-      />
-      <span className="hidden dark:inline-flex">{wordmark}</span>
-    </span>
+    <img
+      src="/assets/oya-apply-logo.png"
+      alt="Oya Apply"
+      referrerPolicy="no-referrer"
+      className={`${heightClass} w-auto block shrink-0 object-contain select-none ${className}`.trim()}
+    />
   );
 }

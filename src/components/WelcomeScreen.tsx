@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ChevronLeft, Eye, EyeOff } from 'lucide-react';
 import { validateEmailAuthInput, type EmailAuthMode } from '../lib/authHelpers';
 import type { EffectiveTheme } from '../lib/theme';
+import { LandingPage } from './LandingPage';
 import { Logo } from './Logo';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -113,6 +114,9 @@ export function WelcomeScreen({
           </header>
 
           <main>
+            <div className="mb-5">
+              <Logo size="auth" />
+            </div>
             <h1 className="font-heading text-[32px] leading-tight text-[var(--oya-text)] mb-2">
               {title}
             </h1>
@@ -316,147 +320,14 @@ export function WelcomeScreen({
   }
 
   return (
-    <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] flex flex-col justify-center">
-      <div className="w-full max-w-[430px] lg:max-w-5xl mx-auto px-5 py-8 lg:py-12">
-        <div className="grid grid-cols-1 lg:grid-cols-12 lg:gap-12 items-center">
-          {/* Left column: Brand, headline, sign-in */}
-          <div className="lg:col-span-6 flex flex-col">
-            <div className="flex items-center justify-between gap-4 mb-8">
-              <Logo size="lg" />
-              <ThemeToggle effectiveTheme={effectiveTheme} onToggle={onToggleTheme} />
-            </div>
-
-            <h1 className="font-heading text-[36px] leading-[1.12] tracking-tight text-[var(--oya-text)] mb-4">
-              Less saving.
-              <br />
-              <span className="relative inline-block">
-                More applying.
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 210 14"
-                  className="w-full h-3 mt-0.5 block"
-                  fill="none"
-                >
-                  <path
-                    d="M3 8.5C58 13.5 142 11 207 3"
-                    stroke="#38b038"
-                    strokeWidth="5"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </span>
-            </h1>
-
-            <p className="text-[16px] leading-relaxed text-[var(--oya-muted)] mb-7 max-w-[46ch]">
-              Share or paste any scholarship, internship or job you find. Oya Apply keeps the deadline and reminds you before it closes.
-            </p>
-
-            {/* Mobile preview card sits between copy and CTA (matches PDF screen 1) */}
-            <div className="lg:hidden mb-8">
-              <PreviewOpportunityCard />
-            </div>
-
-            {authError && (
-              <div
-                role="alert"
-                className="mb-4 rounded-[12px] bg-[var(--oya-surface)] border border-[#f06543] px-4 py-3 text-[16px] text-[var(--oya-text)]"
-              >
-                {authError}
-              </div>
-            )}
-
-            <div className="space-y-3">
-              <button
-                type="button"
-                onClick={onGoogleSignIn}
-                disabled={authLoading}
-                className="w-full min-h-[52px] rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px] px-5 py-3 flex items-center justify-center transition-opacity hover:opacity-95 active:opacity-90 disabled:opacity-60"
-              >
-                {authLoading ? 'Signing in...' : 'Continue with Google'}
-              </button>
-
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => switchView('signin')}
-                  disabled={authLoading}
-                  className="min-h-[48px] rounded-[12px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-text)] font-heading text-[16px] px-4 py-2.5 flex items-center justify-center hover:bg-[var(--oya-surface)] transition-colors"
-                >
-                  Sign in with email
-                </button>
-                <button
-                  type="button"
-                  onClick={() => switchView('signup')}
-                  disabled={authLoading}
-                  className="min-h-[48px] rounded-[12px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-text)] font-heading text-[16px] px-4 py-2.5 flex items-center justify-center hover:bg-[var(--oya-surface)] transition-colors"
-                >
-                  Create account
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={onEnterDemo}
-                className="w-full min-h-[44px] rounded-[12px] text-[var(--oya-muted)] font-heading text-[16px] px-5 py-2 flex items-center justify-center hover:text-[var(--oya-text)] transition-colors"
-              >
-                Preview with sample posts
-              </button>
-            </div>
-
-            <p className="text-center lg:text-left text-[16px] text-[var(--oya-muted)] mt-4">
-              Free to use. Built for students in Nigeria.
-            </p>
-          </div>
-
-          {/* Desktop right column: Preview card + workflow overview */}
-          <div className="hidden lg:block lg:col-span-6 space-y-5">
-            <PreviewOpportunityCard />
-            <div className="bg-[var(--oya-surface)] rounded-[20px] p-6 border border-[var(--oya-border)] space-y-4">
-              <h2 className="font-heading text-[18px] text-[var(--oya-text)]">
-                How it works
-              </h2>
-              <ol className="space-y-3 text-[16px] text-[var(--oya-muted)]">
-                <li className="flex items-start gap-3">
-                  <span className="font-heading text-[var(--oya-text)] tabular-nums shrink-0">1.</span>
-                  <span>Paste a WhatsApp broadcast, drop a link, or upload up to 3 screenshots.</span>
-                </li>
-                <li className="flex items-start gap-3">
-                  <span className="font-heading text-[var(--oya-text)] tabular-nums shrink-0">2.</span>
-                  <span>Review the deadline we pulled out — anything guessed is highlighted in yellow.</span>
-                </li>
-                <li className="flex items-start gap-3">
-                  <span className="font-heading text-[var(--oya-text)] tabular-nums shrink-0">3.</span>
-                  <span>Track days left at a glance and mark opportunities as applied once you submit.</span>
-                </li>
-              </ol>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PreviewOpportunityCard() {
-  return (
-    <div className="bg-[var(--oya-surface)] rounded-[20px] p-4">
-      <p className="font-heading text-[16px] text-[var(--oya-muted)] mb-3">
-        What a saved opportunity looks like
-      </p>
-      <div className="bg-[var(--oya-bg)] rounded-[12px] p-3.5 border border-[var(--oya-border)] flex items-center gap-3.5">
-        <div className="w-[72px] h-[72px] shrink-0 rounded-[12px] bg-[#f06543] text-[#17253a] flex flex-col items-center justify-center px-2">
-          <span className="font-heading text-[24px] leading-none tabular-nums">2</span>
-          <span className="text-[13px] font-bold leading-tight mt-1">days left</span>
-        </div>
-        <div className="min-w-0">
-          <p className="font-heading text-[17px] leading-snug text-[var(--oya-text)]">
-            Bright Futures Undergraduate Scholarship
-          </p>
-          <p className="text-[16px] text-[var(--oya-muted)] mt-1 leading-snug">
-            Reminder emails Wed and Thu, 9am
-          </p>
-        </div>
-      </div>
-    </div>
+    <LandingPage
+      onGoogleSignIn={onGoogleSignIn}
+      onCreateAccount={() => switchView('signup')}
+      onSignIn={() => switchView('signin')}
+      authLoading={authLoading}
+      authError={authError}
+      effectiveTheme={effectiveTheme}
+      onToggleTheme={onToggleTheme}
+    />
   );
 }

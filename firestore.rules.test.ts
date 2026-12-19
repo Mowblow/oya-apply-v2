@@ -48,4 +48,15 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
 
   // 12: Secure list queries enforce resource.data.userId == request.auth.uid
   assert.match(rulesText, /allow list: if isSignedIn\(\) && existing\(\)\.userId == request\.auth\.uid;/);
+
+  // 13: Clients can never create or update is_admin
+  assert.match(rulesText, /!\('is_admin' in incoming\(\)\)/);
+  const updateBlock = rulesText.match(/allow update: if isVerifiedUser\(\)[\s\S]*?affectedKeys\(\)\.hasOnly\(\[([\s\S]*?)\]\)/);
+  assert.ok(updateBlock);
+  assert.doesNotMatch(updateBlock[1], /'is_admin'/);
+
+  // 14: eligibility, skills, and eligibilityOverrides are validated and allowed on opportunity writes
+  assert.match(rulesText, /\(!\('eligibility' in data\) \|\| isValidRequirements\(data\.eligibility\)\)/);
+  assert.match(rulesText, /\(!\('skills' in data\) \|\| isValidRequirements\(data\.skills\)\)/);
+  assert.match(rulesText, /\(!\('eligibilityOverrides' in data\) \|\| \(data\.eligibilityOverrides is map && data\.eligibilityOverrides\.size\(\) <= 25\)\)/);
 });

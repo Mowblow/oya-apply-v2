@@ -1,10 +1,15 @@
 import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { Resend } from 'resend';
 import { DateTime } from 'luxon';
 import { computeReminderSchedule, resolveValidTimezone } from '../src/lib/deadline.ts';
-import type { VerifiedFirebaseUser } from './authVerify.ts';
+import { getFirebaseConfig, type VerifiedFirebaseUser } from './authVerify.ts';
 import { buildActionPageHtml, buildReminderEmail, type EmailOpportunityItem } from './emailTemplate.ts';
+import {
+  getGmailSmtpConfig,
+  getMissingGmailConfigMessage,
+  isValidRecipientEmail,
+  sendEmailViaGmail,
+} from './mailer.ts';
 import {
   describeRemindersDbError,
   ensureRemindersSchema,
@@ -35,12 +40,20 @@ export function resolveAppBaseUrl(requestOrigin?: string): string {
   return 'http://localhost:3000';
 }
 
-function getResendClient(): { client: Resend; fromEmail: string } | null {
-  const apiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!apiKey) return null;
-  const fromEmail =
-    (process.env.FROM_EMAIL || '').trim() || 'Oya Apply <onboarding@resend.dev>';
-  return { client: new Resend(apiKey), fromEmail };
+const testEmailRateLimits = new Map<string, number[]>();
+
+function isTestEmailRateLimited(uid: string): boolean {
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxPerWindow = 5;
+  const recent = (testEmailRateLimits.get(uid) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxPerWindow) {
+    testEmailRateLimits.set(uid, recent);
+    return true;
+  }
+  recent.push(now);
+  testEmailRateLimits.set(uid, recent);
+  return false;
 }
 
 export interface SyncUserPayload {
@@ -422,11 +435,10 @@ export async function handleSendDueReminders(
     return { status: 401, payload: { ok: false, message: 'Unauthorized cron secret.' } };
   }
 
-  const resendInfo = getResendClient();
-  if (!resendInfo) {
+  if (!getGmailSmtpConfig()) {
     return {
       status: 503,
-      payload: { ok: false, message: 'RESEND_API_KEY is not configured.' },
+      payload: { ok: false, message: getMissingGmailConfigMessage() },
     };
   }
 
@@ -548,16 +560,28 @@ export async function handleSendDueReminders(
         unsubscribeToken: userRows[0].unsubscribe_token,
       });
 
-      const sendResult = await resendInfo.client.emails.send({
-        from: resendInfo.fromEmail,
+      const sendResult = await sendEmailViaGmail({
         to: userRows[0].email,
         subject: built.subject,
         html: built.html,
         text: built.text,
       });
 
-      if (sendResult.error) {
-        failures.push({ userId, error: sendResult.error.message || 'Resend rejected email' });
+      if (!sendResult.ok) {
+        failures.push({ userId, error: sendResult.message });
+        if (sendResult.isAuthError) {
+          await client.query('COMMIT');
+          return {
+            status: 502,
+            payload: {
+              ok: false,
+              message: sendResult.message,
+              emailsSent,
+              remindersMarkedSent,
+              failures,
+            },
+          };
+        }
         continue;
       }
 
@@ -600,28 +624,183 @@ export async function handleSendDueReminders(
   }
 }
 
+export async function isUserAdminInFirestore(
+  idToken: string | undefined,
+  uid: string
+): Promise<boolean> {
+  if (!idToken || !uid) return false;
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.projectId || !cfg.firestoreDatabaseId) return false;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as {
+      fields?: {
+        is_admin?: { booleanValue?: boolean };
+      };
+    };
+    return data.fields?.is_admin?.booleanValue === true;
+  } catch {
+    return false;
+  }
+}
+
+export function validateTestReminderAccess(params: {
+  isAdmin: boolean;
+  userEmail: string | null;
+  requestedToEmail?: string;
+}): { ok: true; recipientEmail: string } | { ok: false; status: number; message: string } {
+  if (!params.isAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Only admin accounts can send test reminders.',
+    };
+  }
+  const ownEmail = (params.userEmail || '').trim();
+  if (!isValidRecipientEmail(ownEmail)) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Your signed-in account does not have a valid email address.',
+    };
+  }
+  const requested = (params.requestedToEmail || '').trim();
+  if (requested && requested.toLowerCase() !== ownEmail.toLowerCase()) {
+    return {
+      ok: false,
+      status: 403,
+      message: 'Test reminders can only be sent to your own signed-in email address.',
+    };
+  }
+  return { ok: true, recipientEmail: ownEmail };
+}
+
 export async function handleSendTestReminder(
   user: VerifiedFirebaseUser,
   body: {
     opportunityId?: string;
+    toEmail?: string;
     user?: SyncUserPayload;
     opportunity?: SyncOpportunityPayload;
   },
-  requestOrigin?: string
+  requestOrigin?: string,
+  idToken?: string
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
-  const resendInfo = getResendClient();
-  if (!resendInfo) {
+  const isAdmin = await isUserAdminInFirestore(idToken, user.uid);
+  const access = validateTestReminderAccess({
+    isAdmin,
+    userEmail: user.email,
+    requestedToEmail: body.toEmail,
+  });
+  if (!access.ok) {
     return {
-      status: 503,
+      status: access.status,
       payload: {
         ok: false,
-        message: 'Email sending is not set up yet — add RESEND_API_KEY in Secrets.',
+        message: access.message,
       },
     };
   }
 
+  if (!getGmailSmtpConfig()) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: getMissingGmailConfigMessage(),
+      },
+    };
+  }
+
+  const recipientEmail = access.recipientEmail;
+
+  if (isTestEmailRateLimited(user.uid)) {
+    return {
+      status: 429,
+      payload: {
+        ok: false,
+        message: 'Too many test emails sent. Wait a minute and try again.',
+      },
+    };
+  }
+
+  const oppId = (body.opportunityId || body.opportunity?.id || '').trim();
+  if (!oppId) {
+    return { status: 400, payload: { ok: false, message: 'Missing opportunityId.' } };
+  }
+
+  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+
+  const sendWithoutDb = async (opportunity: SyncOpportunityPayload) => {
+    const tz = resolveValidTimezone(body.user?.timezone, 'Africa/Lagos');
+    const firstName = (
+      body.user?.firstName ||
+      user.displayName?.split(/\s+/)[0] ||
+      user.email?.split('@')[0] ||
+      'Friend'
+    ).trim();
+    const built = buildReminderEmail({
+      firstName,
+      timezone: tz,
+      items: [
+        {
+          opportunityId: opportunity.id || oppId,
+          title: opportunity.title,
+          benefits: opportunity.benefits || '',
+          requirements: Array.isArray(opportunity.requirements) ? opportunity.requirements : [],
+          completedRequirements: Array.isArray(opportunity.completedRequirements)
+            ? opportunity.completedRequirements
+            : [],
+          isFirstEmailForOpportunity: true,
+          applicationUrl: opportunity.applicationUrl || '',
+          deadlineAtIso: opportunity.deadlineAt || null,
+          actionToken: generateToken(),
+        },
+      ],
+      appBaseUrl,
+      unsubscribeToken: generateToken(),
+    });
+
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
+      subject: built.subject,
+      html: built.html,
+      text: built.text,
+    });
+
+    if (!sendResult.ok) {
+      return {
+        status: sendResult.status,
+        payload: {
+          ok: false,
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message,
+        },
+      };
+    }
+
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        sentTo: recipientEmail,
+        subject: built.subject,
+      },
+    };
+  };
+
   const { pool, error: configError } = getRemindersPoolResult();
   if (!pool) {
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
+    }
     return {
       status: 503,
       payload: {
@@ -633,11 +812,7 @@ export async function handleSendTestReminder(
     };
   }
 
-  const oppId = (body.opportunityId || body.opportunity?.id || '').trim();
-  if (!oppId) {
-    return { status: 400, payload: { ok: false, message: 'Missing opportunityId.' } };
-  }
-
+  let dbReachable = true;
   if (body.opportunity) {
     const syncRes = await handleSyncReminders(user, {
       action: 'sync_opportunity',
@@ -645,17 +820,14 @@ export async function handleSendTestReminder(
       opportunity: body.opportunity,
     });
     if (syncRes.payload.ok === false && syncRes.payload.dbReachable === false) {
-      return {
-        status: 503,
-        payload: {
-          ok: false,
-          message: String(syncRes.payload.message || 'Could not reach reminders database.'),
-        },
-      };
+      dbReachable = false;
     }
   }
 
-  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+  if (!dbReachable && body.opportunity) {
+    return sendWithoutDb(body.opportunity);
+  }
+
   let client: PoolClient | null = null;
 
   try {
@@ -687,6 +859,9 @@ export async function handleSendTestReminder(
 
     if (userRowRes.rows.length === 0 || oppRowRes.rows.length === 0) {
       await client.query('ROLLBACK');
+      if (body.opportunity) {
+        return sendWithoutDb(body.opportunity);
+      }
       return { status: 404, payload: { ok: false, message: 'Opportunity not found for reminder.' } };
     }
 
@@ -756,26 +931,27 @@ export async function handleSendTestReminder(
       unsubscribeToken: userRow.unsubscribe_token,
     });
 
-    const sendResult = await resendInfo.client.emails.send({
-      from: resendInfo.fromEmail,
-      to: userRow.email,
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
       subject: built.subject,
       html: built.html,
       text: built.text,
     });
 
-    if (sendResult.error) {
+    if (!sendResult.ok) {
       await client.query('ROLLBACK');
       return {
-        status: 502,
+        status: sendResult.status,
         payload: {
           ok: false,
-          message: sendResult.error.message || 'Resend failed to send the email.',
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message,
         },
       };
     }
 
-    if (targetReminderId) {
+    // Only consume the scheduled reminder when sending to the account owner's own address
+    if (targetReminderId && recipientEmail.toLowerCase() === userRow.email.toLowerCase()) {
       await client.query(
         'UPDATE scheduled_reminders SET sent_at = NOW(), updated_at = NOW() WHERE id = $1',
         [targetReminderId]
@@ -787,13 +963,16 @@ export async function handleSendTestReminder(
       status: 200,
       payload: {
         ok: true,
-        sentTo: userRow.email,
+        sentTo: recipientEmail,
         subject: built.subject,
       },
     };
   } catch (err) {
     if (client) {
       await client.query('ROLLBACK').catch(() => {});
+    }
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
     }
     const msg = describeRemindersDbError(err);
     return { status: 503, payload: { ok: false, message: msg } };

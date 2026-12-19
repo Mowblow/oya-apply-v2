@@ -51,6 +51,7 @@ export function writeStoredThemePreference(preference: ThemePreference): void {
 export function applyThemeToDocument(effective: EffectiveTheme): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
+  root.setAttribute('data-theme', effective);
   root.classList.toggle('dark', effective === 'dark');
   root.style.colorScheme = effective;
 }

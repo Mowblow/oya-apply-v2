@@ -1,11 +1,30 @@
 import { useRef, useState } from 'react';
-import { ChevronLeft, ImagePlus, X } from 'lucide-react';
 import { SAMPLE_WHATSAPP_POST } from '../lib/demoData';
+import { groupOpportunities } from '../lib/deadline';
 import {
   classifyClientHttpFailure,
   compressImageFileToJpeg,
 } from '../lib/imageUtils';
-import type { ExtractApiResponse, SourceType } from '../types';
+import type { EffectiveTheme } from '../lib/theme';
+import type {
+  ExtractApiResponse,
+  Opportunity,
+  SourceType,
+  UserProfile,
+} from '../types';
+import { AppShell } from './AppShell';
+import {
+  Button,
+  Card,
+  CardTitle,
+  CheckIcon,
+  ClipboardIcon,
+  GuessedHighlight,
+  ImageIcon,
+  LinkIcon,
+  PageHeading,
+  XIcon,
+} from './ui';
 
 export interface AddDraftState {
   tab: SourceType;
@@ -31,7 +50,31 @@ interface AddScreenProps {
     rawResponse: string,
     error: string | null
   ) => Promise<void>;
+  profile?: UserProfile | null;
+  opportunities?: Opportunity[];
+  effectiveTheme?: EffectiveTheme;
+  onToggleTheme?: () => void;
+  onNavigate?: (nav: 'tracker' | 'applied' | 'profile') => void;
 }
+
+const FULL_URL_RE = /^https?:\/\/\S+$/i;
+const BARE_DOMAIN_URL_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?::\d{2,5})?(?:[/?#]\S*)?$/i;
+
+function detectSingleUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (FULL_URL_RE.test(trimmed)) return trimmed;
+  if (BARE_DOMAIN_URL_RE.test(trimmed)) return `https://${trimmed}`;
+  return null;
+}
+
+const PULL_OUT_ITEMS: Array<{ title: string; rest: string }> = [
+  { title: 'The deadline', rest: ', down to the time' },
+  { title: 'Can you apply?', rest: ' checked against your profile' },
+  { title: 'What you need', rest: ' as a checklist' },
+  { title: 'How to apply', rest: ' and the link' },
+];
 
 export function AddScreen({
   draft,
@@ -41,16 +84,61 @@ export function AddScreen({
   onBack,
   onExtracted,
   onLogClientFallback,
+  profile = null,
+  opportunities = [],
+  effectiveTheme = 'light',
+  onToggleTheme = () => {},
+  onNavigate,
 }: AddScreenProps) {
   const [submitting, setSubmitting] = useState(false);
   const [preparingImages, setPreparingImages] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showFallbackSwitch, setShowFallbackSwitch] = useState(false);
+  const [clipboardHint, setClipboardHint] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const inputValue = draft.text || draft.url;
+
+  const grouped = groupOpportunities(opportunities, new Date().toISOString());
+  const trackerCount =
+    grouped.thisWeek.length + grouped.later.length + grouped.closed.length;
+  const appliedCount = opportunities.filter((o) => o.status === 'applied').length;
+
+  const updateInput = (value: string) => {
+    const detected = detectSingleUrl(value);
+    onDraftChange({
+      ...draft,
+      tab: detected ? 'link' : 'text',
+      text: value,
+      url: detected ? value.trim() : '',
+    });
+  };
 
   const resetFileInput = () => {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePasteClipboard = async () => {
+    setClipboardHint(null);
+    setErrorMsg(null);
+    setShowFallbackSwitch(false);
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
+        throw new Error('Clipboard unavailable');
+      }
+      const clipText = await navigator.clipboard.readText();
+      if (clipText) {
+        updateInput(clipText);
+        return;
+      }
+      textareaRef.current?.focus();
+      setClipboardHint('Long-press the box and tap Paste');
+    } catch {
+      textareaRef.current?.focus();
+      setClipboardHint('Long-press the box and tap Paste');
     }
   };
 
@@ -73,7 +161,9 @@ export function AddScreen({
           file.type.startsWith('image/') ||
           /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
         if (!looksLikeImage) {
-          throw new Error('Could not read that file. Please choose a PNG, JPG, or WebP screenshot.');
+          throw new Error(
+            'Could not read that file. Please choose a PNG, JPG, or WebP screenshot.'
+          );
         }
         const compressed = await compressImageFileToJpeg(file, {
           maxLongSide: 1600,
@@ -115,7 +205,12 @@ export function AddScreen({
     error: string | null
   ) => {
     try {
-      await onLogClientFallback(inputType, model || 'gemini-4-hydrogen', rawResponse, error);
+      await onLogClientFallback(
+        inputType,
+        model || 'gemini-4-hydrogen',
+        rawResponse,
+        error
+      );
     } catch {
       // Never hide extraction UI feedback if client fallback logging fails
     }
@@ -125,17 +220,25 @@ export function AddScreen({
     if (submitting || preparingImages) return;
     setErrorMsg(null);
     setShowFallbackSwitch(false);
+    setClipboardHint(null);
 
-    if (draft.tab === 'text' && draft.text.trim().length < 15) {
+    const trimmed = inputValue.trim();
+    const detectedUrl = detectSingleUrl(trimmed);
+
+    let sourceType: SourceType;
+    if (draft.images.length > 0 && !trimmed) {
+      sourceType = 'screenshot';
+    } else if (detectedUrl) {
+      sourceType = 'link';
+    } else if (trimmed.length >= 15) {
+      sourceType = 'text';
+    } else if (draft.images.length > 0) {
+      sourceType = 'screenshot';
+    } else if (trimmed.length > 0) {
       setErrorMsg('Paste the WhatsApp message or post first (at least a few words).');
       return;
-    }
-    if (draft.tab === 'link' && !draft.url.trim()) {
-      setErrorMsg('Paste a link to the opportunity page first.');
-      return;
-    }
-    if (draft.tab === 'screenshot' && draft.images.length === 0) {
-      setErrorMsg('Add 1 to 3 screenshots of the post first.');
+    } else {
+      setErrorMsg('Paste a message or link, or add 1 to 3 screenshots first.');
       return;
     }
 
@@ -153,11 +256,11 @@ export function AddScreen({
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          inputType: draft.tab,
-          text: draft.tab === 'text' ? draft.text : undefined,
-          url: draft.tab === 'link' ? draft.url.trim() : undefined,
+          inputType: sourceType,
+          text: sourceType === 'text' ? inputValue : undefined,
+          url: sourceType === 'link' ? detectedUrl! : undefined,
           images:
-            draft.tab === 'screenshot'
+            sourceType === 'screenshot'
               ? draft.images.map((i) => ({ mimeType: i.mimeType, data: i.data }))
               : undefined,
           todayDate,
@@ -178,7 +281,9 @@ export function AddScreen({
           data?.message || classifyClientHttpFailure(response.status, rawText);
         const logDetail =
           data?.error ||
-          (data?.message ? `${failureReason}` : `HTTP ${response.status}: ${rawText.slice(0, 300)}`);
+          (data?.message
+            ? `${failureReason}`
+            : `HTTP ${response.status}: ${rawText.slice(0, 300)}`);
 
         setErrorMsg(failureReason);
         if (data?.fallbackToText) {
@@ -187,7 +292,7 @@ export function AddScreen({
 
         if (!data?.loggedByServer) {
           await safeLogFallback(
-            draft.tab,
+            sourceType,
             data?.model || 'gemini-4-hydrogen',
             data?.rawResponse || '',
             logDetail
@@ -197,7 +302,7 @@ export function AddScreen({
       }
 
       if (!data.loggedByServer && data.model) {
-        await safeLogFallback(draft.tab, data.model, data.rawResponse || '', null);
+        await safeLogFallback(sourceType, data.model, data.rawResponse || '', null);
       }
 
       if (!data.extraction.isOpportunity) {
@@ -208,225 +313,269 @@ export function AddScreen({
       }
 
       const rawInput =
-        draft.tab === 'text'
-          ? draft.text
-          : draft.tab === 'link'
-            ? draft.url.trim()
+        sourceType === 'text'
+          ? inputValue
+          : sourceType === 'link'
+            ? detectedUrl!
             : `Screenshots (${draft.images.map((i) => i.name).join(', ')})`;
 
-      onExtracted(data, draft.tab, rawInput);
+      onExtracted(data, sourceType, rawInput);
     } catch (err) {
       const detail = err instanceof Error && err.message ? err.message : 'Network error';
       const msg = `Could not upload or read that post (${detail}). Check your connection and try again.`;
       setErrorMsg(msg);
-      await safeLogFallback(draft.tab, 'gemini-4-hydrogen', '', detail);
+      await safeLogFallback(sourceType, 'gemini-4-hydrogen', '', detail);
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
-    <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] pb-10">
-      <div className="w-full max-w-[430px] lg:max-w-2xl mx-auto px-5 pt-5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="min-h-[44px] inline-flex items-center gap-1 text-[var(--oya-text)] font-heading text-[16px] -ml-1 pr-3 mb-4"
-        >
-          <ChevronLeft className="w-5 h-5" aria-hidden="true" />
-          <span>Tracker</span>
-        </button>
+  const atImageLimit = draft.images.length >= 3;
 
-        <h1 className="font-heading text-[30px] leading-tight text-[var(--oya-text)] mb-2">
-          Add an opportunity
-        </h1>
-        <p className="text-[16px] text-[var(--oya-muted)] mb-6">
+  return (
+    <AppShell
+      activeNav="add"
+      onNavigate={(nav) => {
+        if (onNavigate) {
+          onNavigate(nav);
+        } else {
+          onBack();
+        }
+      }}
+      onOpenAdd={() => {
+        textareaRef.current?.focus();
+      }}
+      trackerCount={trackerCount}
+      appliedCount={appliedCount}
+      profile={profile}
+      effectiveTheme={effectiveTheme}
+      onToggleTheme={onToggleTheme}
+    >
+      <section className="max-w-[1080px]">
+        <PageHeading before="Add an " accentWord="opportunity" />
+        <p className="m-0 mt-2 text-[18px] leading-[1.45] text-[var(--muted)]">
           Drop in whatever you have. We&apos;ll find the deadline and the details.
         </p>
 
-        {/* Segmented tabs: Text | Link | Screenshot */}
-        <div
-          role="tablist"
-          aria-label="Input method"
-          className="bg-[var(--oya-surface)] rounded-[12px] p-1 grid grid-cols-3 gap-1 mb-6"
-        >
-          {(
-            [
-              { id: 'text', label: 'Text' },
-              { id: 'link', label: 'Link' },
-              { id: 'screenshot', label: 'Screenshot' },
-            ] as Array<{ id: SourceType; label: string }>
-          ).map((t) => {
-            const active = draft.tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => {
-                  setErrorMsg(null);
-                  setShowFallbackSwitch(false);
-                  onDraftChange({ ...draft, tab: t.id });
-                }}
-                className={`min-h-[44px] rounded-[8px] font-heading text-[16px] transition-colors ${
-                  active
-                    ? 'bg-[var(--oya-bg)] text-[var(--oya-text)] border border-[var(--oya-border)]'
-                    : 'text-[var(--oya-muted)] hover:text-[var(--oya-text)]'
-                }`}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Tab content */}
-        {draft.tab === 'text' && (
-          <div className="mb-6">
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <label htmlFor="opp-message" className="font-heading text-[16px] text-[var(--oya-text)]">
-                Message
-              </label>
-              {!draft.text.trim() && (
+        <div className="mt-7 flex flex-wrap items-start gap-8">
+          {/* Form column */}
+          <div className="flex min-w-0 flex-[1_1_560px] flex-col gap-5">
+            <Card className="gap-4 rounded-[24px] p-5 sm:p-7">
+              {/* 1. Label row */}
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="opp-input"
+                  className="text-[17px] font-bold leading-[1.2] text-[var(--text)]"
+                >
+                  Message or link
+                </label>
                 <button
                   type="button"
-                  onClick={() =>
-                    onDraftChange({ ...draft, text: SAMPLE_WHATSAPP_POST })
-                  }
-                  className="min-h-[44px] text-[16px] text-[#246eb9] dark:text-[#68aef5] underline underline-offset-4 px-1"
+                  onClick={() => {
+                    setClipboardHint(null);
+                    setErrorMsg(null);
+                    setShowFallbackSwitch(false);
+                    updateInput(SAMPLE_WHATSAPP_POST);
+                  }}
+                  className="inline-flex min-h-[44px] items-center px-1 text-[16px] font-bold text-[var(--link)] underline underline-offset-4 transition-opacity hover:opacity-80"
                 >
                   Use sample post
                 </button>
-              )}
-            </div>
-            <textarea
-              id="opp-message"
-              value={draft.text}
-              onChange={(e) => onDraftChange({ ...draft, text: e.target.value })}
-              placeholder="Paste the scholarship, internship, job or grant message from WhatsApp..."
-              rows={9}
-              className="w-full rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-bg)] p-4 text-[16px] leading-relaxed text-[var(--oya-text)] placeholder:text-[var(--oya-muted)] focus:outline-none focus:border-[#246eb9]"
-            />
-            <p className="text-[16px] text-[var(--oya-muted)] mt-3">
+              </div>
+
+              {/* 2. Unified textarea */}
+              <div className="flex flex-col gap-2">
+                <textarea
+                  ref={textareaRef}
+                  id="opp-input"
+                  value={inputValue}
+                  onChange={(e) => {
+                    if (clipboardHint) setClipboardHint(null);
+                    if (errorMsg) setErrorMsg(null);
+                    if (showFallbackSwitch) setShowFallbackSwitch(false);
+                    updateInput(e.target.value);
+                  }}
+                  placeholder="Paste a WhatsApp message, or a link to the post"
+                  className="min-h-[200px] w-full resize-y rounded-[16px] border-[1.5px] border-[var(--borderStrong)] bg-[var(--bg)] p-4 text-[17px] leading-[1.5] text-[var(--text)] placeholder:text-[var(--muted)]"
+                />
+
+                {clipboardHint && (
+                  <p
+                    role="status"
+                    className="m-0 text-[15px] font-bold text-[var(--text)]"
+                  >
+                    {clipboardHint}
+                  </p>
+                )}
+              </div>
+
+              {/* 3. Hint line */}
+              <p className="m-0 flex items-start gap-2 text-[15px] leading-[1.45] text-[var(--muted)]">
+                <LinkIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--muted)]" />
+                <span>
+                  Message or link, it works either way. We&apos;ll tell which one it is.
+                </span>
+              </p>
+
+              {/* 4. Paste copied message button */}
+              <Button
+                variant="secondary"
+                fullWidth
+                onClick={handlePasteClipboard}
+                className="!min-h-[64px] !rounded-[16px] !text-[18px]"
+              >
+                <ClipboardIcon className="h-5 w-5 shrink-0" />
+                <span>Paste copied message</span>
+              </Button>
+
+              {/* 5. Divider with "or" */}
+              <div className="my-1 flex items-center gap-4" aria-hidden="true">
+                <span className="h-px flex-1 bg-[var(--border)]" />
+                <span className="text-[15px] leading-none text-[var(--muted)]">or</span>
+                <span className="h-px flex-1 bg-[var(--border)]" />
+              </div>
+
+              {/* 6. Screenshot drop zone */}
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  disabled={atImageLimit || preparingImages}
+                  onClick={() => resetFileInput()}
+                  onChange={(e) => handleImagePick(e.target.files)}
+                  className="sr-only"
+                  id="screenshot-upload"
+                />
+                <label
+                  htmlFor="screenshot-upload"
+                  aria-disabled={atImageLimit || preparingImages}
+                  className={`flex min-h-[140px] w-full flex-col items-center justify-center gap-1.5 rounded-[16px] border-2 border-dashed border-[var(--borderStrong)] p-5 text-center transition-colors ${
+                    atImageLimit || preparingImages
+                      ? 'cursor-default opacity-70'
+                      : 'cursor-pointer hover:border-[var(--text)]'
+                  }`}
+                >
+                  <ImageIcon className="mb-1 h-7 w-7 text-[var(--text)]" />
+                  <span className="text-[17px] font-bold leading-[1.25] text-[var(--text)]">
+                    {preparingImages
+                      ? 'Preparing screenshots...'
+                      : atImageLimit
+                        ? '3 of 3 screenshots added'
+                        : 'Upload screenshots'}
+                  </span>
+                  <span className="text-[15px] leading-[1.35] text-[var(--muted)]">
+                    {atImageLimit
+                      ? 'Remove one below to pick another image'
+                      : 'Up to 3 images of a flyer or post'}
+                  </span>
+                </label>
+
+                {draft.images.length > 0 && (
+                  <ul className="m-0 mt-4 flex list-none flex-col gap-2.5 p-0">
+                    {draft.images.map((img, idx) => (
+                      <li
+                        key={`${img.name}-${idx}`}
+                        className="flex min-h-[56px] items-center gap-3 rounded-[12px] bg-[var(--surface)] pl-4 pr-1.5"
+                      >
+                        <ImageIcon className="h-5 w-5 shrink-0 text-[var(--muted)]" />
+                        <span className="min-w-0 flex-1 truncate text-[16px] text-[var(--text)]">
+                          {img.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeImage(idx)}
+                          aria-label={`Remove ${img.name}`}
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[10px] text-[var(--text)] transition-colors hover:bg-[var(--card)]"
+                        >
+                          <XIcon className="h-5 w-5" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </Card>
+
+            {/* Android tip */}
+            <p className="m-0 text-[16px] leading-[1.5] text-[var(--muted)]">
               On Android it&apos;s quicker from WhatsApp: hold the message, tap Share, then pick Oya Apply.
             </p>
-          </div>
-        )}
 
-        {draft.tab === 'link' && (
-          <div className="mb-6">
-            <label htmlFor="opp-link" className="block font-heading text-[16px] text-[var(--oya-text)] mb-2">
-              Opportunity link
-            </label>
-            <input
-              id="opp-link"
-              type="url"
-              value={draft.url}
-              onChange={(e) => onDraftChange({ ...draft, url: e.target.value })}
-              placeholder="https://example.com/scholarship"
-              className="w-full min-h-[48px] rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-bg)] px-4 py-3 text-[16px] text-[var(--oya-text)] placeholder:text-[var(--oya-muted)] focus:outline-none focus:border-[#246eb9]"
-            />
-            <p className="text-[16px] text-[var(--oya-muted)] mt-3">
-              We&apos;ll read the page for you. Some sites block automated reading — if that happens, just paste the text instead.
-            </p>
-          </div>
-        )}
-
-        {draft.tab === 'screenshot' && (
-          <div className="mb-6">
-            <p className="font-heading text-[16px] text-[var(--oya-text)] mb-2">
-              Screenshots (up to 3 images)
-            </p>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              onClick={() => resetFileInput()}
-              onChange={(e) => handleImagePick(e.target.files)}
-              className="sr-only"
-              id="screenshot-upload"
-            />
-            {draft.images.length < 3 && (
-              <label
-                htmlFor="screenshot-upload"
-                className="w-full min-h-[120px] rounded-[12px] border-2 border-dashed border-[var(--oya-border)] bg-[var(--oya-surface)] flex flex-col items-center justify-center gap-2 p-5 cursor-pointer hover:border-[var(--oya-text)] transition-colors"
+            {/* Error state (restyled with tokens, no blue spinner) */}
+            {errorMsg && (
+              <div
+                role="alert"
+                className="flex flex-col gap-3 rounded-[16px] border border-[var(--borderStrong)] bg-[var(--surface)] p-4 text-[16px] leading-[1.5] text-[var(--text)]"
               >
-                <ImagePlus className="w-6 h-6 text-[var(--oya-text)]" aria-hidden="true" />
-                <span className="font-heading text-[16px] text-[var(--oya-text)]">
-                  {preparingImages
-                    ? 'Preparing screenshots...'
-                    : `Choose screenshots (${draft.images.length}/3)`}
-                </span>
-                <span className="text-[16px] text-[var(--oya-muted)]">
-                  PNG, JPG or WebP from WhatsApp or Instagram
-                </span>
-              </label>
-            )}
-
-            {draft.images.length > 0 && (
-              <div className="grid grid-cols-3 gap-3 mt-4">
-                {draft.images.map((img, idx) => (
-                  <div
-                    key={`${img.name}-${idx}`}
-                    className="relative rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-surface)] overflow-hidden"
-                  >
-                    <img
-                      src={img.previewUrl}
-                      alt={`Screenshot ${idx + 1}`}
-                      className="w-full h-28 object-cover"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => removeImage(idx)}
-                      aria-label={`Remove screenshot ${idx + 1}`}
-                      className="absolute top-1 right-1 w-9 h-9 rounded-full bg-[var(--oya-text)] text-[var(--oya-bg)] flex items-center justify-center"
+                <p className="m-0 text-[var(--text)]">{errorMsg}</p>
+                {showFallbackSwitch && (
+                  <div>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setShowFallbackSwitch(false);
+                        textareaRef.current?.focus();
+                      }}
+                      className="!min-h-[44px] !px-4 !text-[15px]"
                     >
-                      <X className="w-4 h-4" aria-hidden="true" />
-                    </button>
+                      Paste the text instead
+                    </Button>
                   </div>
-                ))}
+                )}
               </div>
             )}
-          </div>
-        )}
 
-        {errorMsg && (
-          <div
-            role="alert"
-            className="mb-5 rounded-[12px] bg-[var(--oya-surface)] border border-[#f06543] p-4 text-[16px] text-[var(--oya-text)]"
+            {/* Primary submit button */}
+            <Button
+              variant="primary"
+              fullWidth
+              onClick={handleSubmit}
+              disabled={submitting || preparingImages}
+              className="!min-h-[60px] !rounded-[16px] !text-[18px]"
+            >
+              {submitting
+                ? 'Reading it for me...'
+                : preparingImages
+                  ? 'Preparing screenshots...'
+                  : 'Read it for me'}
+            </Button>
+          </div>
+
+          {/* Desktop-only right-hand aside */}
+          <aside
+            aria-label="What we will pull out"
+            className="hidden min-[900px]:flex min-[900px]:flex-[0_1_340px] min-[900px]:flex-col min-[900px]:gap-4 min-[900px]:rounded-[24px] min-[900px]:border min-[900px]:border-[var(--border)] min-[900px]:bg-[var(--surface)] min-[900px]:p-6"
           >
-            <p>{errorMsg}</p>
-            {showFallbackSwitch && (
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMsg(null);
-                  setShowFallbackSwitch(false);
-                  onDraftChange({ ...draft, tab: 'text' });
-                }}
-                className="mt-3 min-h-[44px] px-4 rounded-[8px] bg-[var(--oya-bg)] border border-[var(--oya-border)] font-heading text-[16px] text-[var(--oya-text)]"
-              >
-                Switch to Text tab
-              </button>
-            )}
-          </div>
-        )}
+            <CardTitle as="h2">What we&apos;ll pull out</CardTitle>
 
-        <button
-          type="button"
-          onClick={handleSubmit}
-          disabled={submitting || preparingImages}
-          className="w-full min-h-[52px] rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px] px-5 py-3 flex items-center justify-center hover:opacity-95 disabled:opacity-60"
-        >
-          {submitting
-            ? 'Reading it for me...'
-            : preparingImages
-              ? 'Preparing screenshots...'
-              : 'Read it for me'}
-        </button>
-      </div>
-    </div>
+            <ul className="m-0 flex list-none flex-col gap-3.5 p-0">
+              {PULL_OUT_ITEMS.map((item) => (
+                <li
+                  key={item.title}
+                  className="flex items-start gap-2.5 text-[16px] leading-[1.45] text-[var(--text)]"
+                >
+                  <CheckIcon
+                    className="mt-[3px] h-[18px] w-[18px] shrink-0 text-[#4cb944]"
+                    strokeWidth={2.75}
+                  />
+                  <span>
+                    <strong className="font-bold">{item.title}</strong>
+                    {item.rest}
+                  </span>
+                </li>
+              ))}
+            </ul>
+
+            <p className="m-0 pt-1 text-[15px] leading-[1.5] text-[var(--muted)]">
+              You check everything before it&apos;s saved. Anything we guessed is{' '}
+              <GuessedHighlight>marked like this</GuessedHighlight>.
+            </p>
+          </aside>
+        </div>
+      </section>
+    </AppShell>
   );
 }

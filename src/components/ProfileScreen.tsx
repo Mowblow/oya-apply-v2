@@ -1,15 +1,32 @@
 import { useEffect, useState } from 'react';
-import { ChevronLeft } from 'lucide-react';
-import type { ThemePreference } from '../lib/theme';
+import { groupOpportunities } from '../lib/deadline';
+import type { EffectiveTheme, ThemePreference } from '../lib/theme';
 import { deriveFirstName, getTimezoneOptions } from '../lib/timezones';
-import type { UserProfile } from '../types';
+import type { Opportunity, UserProfile } from '../types';
+import { AppShell } from './AppShell';
+import {
+  Button,
+  Card,
+  CardTitle,
+  ChevronLeftIcon,
+  FieldGroup,
+  FieldLabel,
+  Input,
+  PageHeading,
+  Select,
+} from './ui';
 
 interface ProfileScreenProps {
   profile: UserProfile;
+  opportunities?: Opportunity[];
   isDemo: boolean;
   backLabel?: string;
   focusField?: keyof UserProfile;
   themePreference: ThemePreference;
+  effectiveTheme?: EffectiveTheme;
+  onToggleTheme?: () => void;
+  onNavigate?: (nav: 'tracker' | 'applied' | 'profile') => void;
+  onOpenAdd?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onBack: () => void;
   onSaveProfile: (updates: Partial<Omit<UserProfile, 'userId'>>) => Promise<void>;
@@ -46,12 +63,24 @@ const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
   { value: 'system', label: 'System' },
 ];
 
+function getReminderCity(iana: string): string {
+  if (!iana || iana === 'Africa/Lagos') return 'Lagos';
+  if (iana === 'UTC') return 'UTC';
+  const last = iana.includes('/') ? iana.split('/').pop()! : iana;
+  return last.replace(/_/g, ' ');
+}
+
 export function ProfileScreen({
   profile,
+  opportunities = [],
   isDemo,
   backLabel = 'Tracker',
   focusField,
   themePreference,
+  effectiveTheme = 'light',
+  onToggleTheme = () => {},
+  onNavigate,
+  onOpenAdd,
   onChangeThemePreference,
   onBack,
   onSaveProfile,
@@ -113,6 +142,12 @@ export function ProfileScreen({
       ? [level, ...CURRENT_LEVEL_OPTIONS]
       : CURRENT_LEVEL_OPTIONS;
 
+  const groupedOpps = groupOpportunities(opportunities);
+  const trackerCount =
+    groupedOpps.thisWeek.length + groupedOpps.later.length + groupedOpps.closed.length;
+  const appliedCount = opportunities.filter((o) => o.status === 'applied').length;
+  const reminderCity = getReminderCity(timezone);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim()) {
@@ -162,248 +197,276 @@ export function ProfileScreen({
     }
   };
 
-  const inputClass =
-    'w-full min-h-[48px] rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-bg)] px-3.5 py-2.5 text-[16px] text-[var(--oya-text)] placeholder:text-[var(--oya-muted)] focus:outline-none focus:border-[#246eb9]';
-  const selectClass =
-    'w-full min-h-[48px] rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-bg)] px-3.5 py-2.5 text-[16px] text-[var(--oya-text)] focus:outline-none focus:border-[#246eb9]';
+  const handleShellNavigate = (nav: 'tracker' | 'applied' | 'profile') => {
+    if (onNavigate) {
+      onNavigate(nav);
+      return;
+    }
+    if (nav !== 'profile') {
+      onBack();
+    }
+  };
 
   return (
-    <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] pb-12">
-      <div className="w-full max-w-[430px] lg:max-w-xl mx-auto px-5 pt-5">
+    <AppShell
+      activeNav="profile"
+      onNavigate={handleShellNavigate}
+      onOpenAdd={onOpenAdd ?? onBack}
+      trackerCount={trackerCount}
+      appliedCount={appliedCount}
+      profile={profile}
+      effectiveTheme={effectiveTheme}
+      onToggleTheme={onToggleTheme}
+    >
+      {backLabel === 'Back' && (
         <button
           type="button"
           onClick={onBack}
-          className="min-h-[44px] inline-flex items-center gap-1 text-[var(--oya-text)] font-heading text-[16px] -ml-1 pr-3 mb-4"
+          className="mb-3 -ml-1 inline-flex min-h-[44px] items-center gap-1 pr-3 text-[16px] font-bold text-[var(--text)]"
         >
-          <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+          <ChevronLeftIcon className="h-5 w-5" />
           <span>{backLabel}</span>
         </button>
+      )}
 
-        <h1 className="font-heading text-[32px] leading-tight text-[var(--oya-text)] mb-2">
-          Your profile
-        </h1>
-        <p className="text-[16px] text-[var(--oya-muted)] mb-6">
-          Manage your name, appearance, reminder settings, and details used to check if you qualify.
+      <header className="mb-7">
+        <PageHeading before="Your " accentWord="profile" />
+        <p className="m-0 mt-2.5 max-w-[640px] text-[18px] leading-[1.5] text-[var(--muted)]">
+          Your name, reminders, how the app looks, and the details we use to check if you qualify.
         </p>
+      </header>
 
-        <form onSubmit={handleSave} className="space-y-6" noValidate>
-          <section className="bg-[var(--oya-surface)] rounded-[20px] p-4 space-y-4">
-            <div>
-              <label htmlFor="prof-full-name" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                Full name
-              </label>
-              <input
-                id="prof-full-name"
-                type="text"
-                required
-                value={fullName}
-                onChange={(e) => {
-                  setFullName(e.target.value);
-                  markDirty();
-                }}
-                className={inputClass}
-              />
-            </div>
+      <form onSubmit={handleSave} noValidate>
+        <div className="flex flex-wrap items-start gap-6">
+          {/* Left column */}
+          <div className="flex min-w-0 flex-[1_1_420px] flex-col gap-6">
+            <Card animate delayMs={0}>
+              <CardTitle>About you</CardTitle>
 
-            <div>
-              <label htmlFor="prof-first-name" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                What should we call you?
-              </label>
-              <input
-                id="prof-first-name"
-                type="text"
-                required
-                value={firstName}
-                onChange={(e) => {
-                  setFirstName(e.target.value);
-                  markDirty();
-                }}
-                className={inputClass}
-              />
-            </div>
-
-            <div>
-              <label htmlFor="prof-email" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                Email
-              </label>
-              <input
-                id="prof-email"
-                type="email"
-                value={profile.email}
-                readOnly
-                aria-readonly="true"
-                className="w-full min-h-[48px] rounded-[12px] border border-[var(--oya-border)] bg-[var(--oya-surface)] px-3.5 py-2.5 text-[16px] text-[var(--oya-muted)] focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="prof-timezone" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                Time zone
-              </label>
-              <select
-                id="prof-timezone"
-                value={timezone}
-                onChange={(e) => {
-                  setTimezone(e.target.value);
-                  markDirty();
-                }}
-                className={selectClass}
-              >
-                {timezoneOptions.map((tz) => (
-                  <option key={tz.iana} value={tz.iana}>
-                    {tz.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex items-center justify-between gap-4 bg-[var(--oya-bg)] rounded-[12px] border border-[var(--oya-border)] px-3.5 py-2.5 min-h-[52px]">
-              <span id="prof-reminders-label" className="font-heading text-[16px] text-[var(--oya-text)]">
-                Email reminders
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={remindersEnabled}
-                aria-labelledby="prof-reminders-label"
-                onClick={() => {
-                  setRemindersEnabled((prev) => !prev);
-                  markDirty();
-                }}
-                className={`relative inline-flex items-center shrink-0 w-[56px] h-[34px] rounded-full border transition-colors p-1 ${
-                  remindersEnabled
-                    ? 'bg-[var(--oya-text)] border-[var(--oya-text)] justify-end'
-                    : 'bg-[var(--oya-surface)] border-[var(--oya-border)] justify-start'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`w-6 h-6 rounded-full transition-colors ${
-                    remindersEnabled ? 'bg-[var(--oya-bg)]' : 'bg-[var(--oya-muted)]'
-                  }`}
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-full-name">Full name</FieldLabel>
+                <Input
+                  id="prof-full-name"
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => {
+                    setFullName(e.target.value);
+                    markDirty();
+                  }}
                 />
-              </button>
-            </div>
+              </FieldGroup>
 
-            <div>
-              <span id="prof-appearance-label" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                Appearance
-              </span>
-              <div
-                role="group"
-                aria-labelledby="prof-appearance-label"
-                className="bg-[var(--oya-bg)] rounded-[12px] border border-[var(--oya-border)] p-1 grid grid-cols-3 gap-1"
-              >
-                {THEME_OPTIONS.map((opt) => {
-                  const selected = themePreference === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => onChangeThemePreference(opt.value)}
-                      className={`min-h-[44px] rounded-[8px] font-heading text-[15px] transition-colors ${
-                        selected
-                          ? 'bg-[var(--oya-text)] text-[var(--oya-bg)]'
-                          : 'text-[var(--oya-muted)] hover:text-[var(--oya-text)]'
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-first-name">What should we call you?</FieldLabel>
+                <Input
+                  id="prof-first-name"
+                  type="text"
+                  required
+                  value={firstName}
+                  onChange={(e) => {
+                    setFirstName(e.target.value);
+                    markDirty();
+                  }}
+                />
+              </FieldGroup>
+
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-email">Email</FieldLabel>
+                <Input
+                  id="prof-email"
+                  type="email"
+                  value={profile.email}
+                  readOnly
+                  aria-readonly="true"
+                />
+                <p className="m-0 text-[14px] leading-[1.4] text-[var(--muted)]">
+                  From your Google account. Reminders go here.
+                </p>
+              </FieldGroup>
+
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-timezone">Time zone</FieldLabel>
+                <Select
+                  id="prof-timezone"
+                  value={timezone}
+                  onChange={(e) => {
+                    setTimezone(e.target.value);
+                    markDirty();
+                  }}
+                >
+                  {timezoneOptions.map((tz) => (
+                    <option key={tz.iana} value={tz.iana}>
+                      {tz.label}
+                    </option>
+                  ))}
+                </Select>
+              </FieldGroup>
+            </Card>
+
+            <Card animate delayMs={40}>
+              <CardTitle>Reminders and look</CardTitle>
+
+              <div className="flex items-center justify-between gap-4 rounded-[16px] border border-[var(--border)] px-4 py-3.5">
+                <div className="min-w-0">
+                  <div
+                    id="prof-reminders-label"
+                    className="text-[17px] font-bold leading-[1.3] text-[var(--text)]"
+                  >
+                    Email reminders
+                  </div>
+                  <p className="m-0 mt-0.5 text-[15px] leading-[1.4] text-[var(--muted)]">
+                    {`At 9am ${reminderCity} time, timed to each deadline`}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={remindersEnabled}
+                  aria-labelledby="prof-reminders-label"
+                  onClick={() => {
+                    setRemindersEnabled((prev) => !prev);
+                    markDirty();
+                  }}
+                  className="inline-flex min-h-[44px] min-w-[60px] shrink-0 cursor-pointer items-center justify-center rounded-full"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-[34px] w-[60px] items-center rounded-full border-2 transition-colors duration-150 ${
+                      remindersEnabled
+                        ? 'border-[var(--text)] bg-[var(--text)]'
+                        : 'border-[var(--borderStrong)] bg-transparent'
+                    }`}
+                  >
+                    <span
+                      className={`h-[26px] w-[26px] rounded-full transition-transform duration-150 ease-out ${
+                        remindersEnabled
+                          ? 'translate-x-[28px] bg-[var(--inv)]'
+                          : 'translate-x-[2px] bg-[var(--borderStrong)]'
                       }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </section>
-
-          <section aria-labelledby="prof-qualify-heading" className="bg-[var(--oya-surface)] rounded-[20px] p-4 space-y-4">
-            <h2 id="prof-qualify-heading" className="font-heading text-[20px] text-[var(--oya-text)]">
-              Help us check if you qualify
-            </h2>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="prof-nationality" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Nationality
-                </label>
-                <input
-                  id="prof-nationality"
-                  type="text"
-                  value={nationality}
-                  onChange={(e) => {
-                    setNationality(e.target.value);
-                    markDirty();
-                  }}
-                  placeholder="Nigerian"
-                  className={inputClass}
-                />
+                    />
+                  </span>
+                </button>
               </div>
 
-              <div>
-                <label htmlFor="prof-country" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Country you live in
-                </label>
-                <input
-                  id="prof-country"
-                  type="text"
-                  value={countryOfResidence}
-                  onChange={(e) => {
-                    setCountryOfResidence(e.target.value);
-                    markDirty();
-                  }}
-                  placeholder="Nigeria"
-                  className={inputClass}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="prof-education" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Education level
-                </label>
-                <select
-                  id="prof-education"
-                  value={educationLevel}
-                  onChange={(e) => {
-                    setEducationLevel(e.target.value);
-                    markDirty();
-                  }}
-                  className={selectClass}
+              <FieldGroup>
+                <span
+                  id="prof-appearance-label"
+                  className="block text-[16px] font-bold leading-[1.3] text-[var(--text)]"
                 >
-                  {EDUCATION_LEVELS.map((opt) => (
-                    <option key={opt.value || 'empty'} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="prof-level" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Current level
-                </label>
-                <select
-                  id="prof-level"
-                  value={level}
-                  onChange={(e) => {
-                    setLevel(e.target.value);
-                    markDirty();
-                  }}
-                  className={selectClass}
+                  Appearance
+                </span>
+                <div
+                  role="group"
+                  aria-labelledby="prof-appearance-label"
+                  className="grid grid-cols-3 gap-1 rounded-[14px] border-[1.5px] border-[var(--borderStrong)] p-1"
                 >
-                  <option value="">Select level</option>
-                  {levelOptions.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {lvl}
-                    </option>
-                  ))}
-                </select>
+                  {THEME_OPTIONS.map((opt) => {
+                    const selected = themePreference === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => onChangeThemePreference(opt.value)}
+                        className={`min-h-[48px] rounded-[10px] text-[16px] font-bold transition-colors duration-150 ${
+                          selected
+                            ? 'bg-[var(--text)] text-[var(--inv)]'
+                            : 'text-[var(--text)] hover:bg-[var(--surface)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </FieldGroup>
+            </Card>
+          </div>
+
+          {/* Right column */}
+          <div className="flex min-w-0 flex-[1_1_420px] flex-col gap-6">
+            <Card animate delayMs={80} aria-labelledby="prof-qualify-heading">
+              <div className="flex flex-col gap-1">
+                <CardTitle id="prof-qualify-heading">Help us check if you qualify</CardTitle>
+                <p className="m-0 text-[15px] leading-[1.4] text-[var(--muted)]">
+                  Only used to compare you with each opportunity&apos;s rules.
+                </p>
               </div>
 
-              <div className="sm:col-span-2">
-                <label htmlFor="prof-institution" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Institution
-                </label>
-                <input
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-4">
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-nationality">Nationality</FieldLabel>
+                  <Input
+                    id="prof-nationality"
+                    type="text"
+                    value={nationality}
+                    onChange={(e) => {
+                      setNationality(e.target.value);
+                      markDirty();
+                    }}
+                    placeholder="Nigerian"
+                  />
+                </FieldGroup>
+
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-country">Country you live in</FieldLabel>
+                  <Input
+                    id="prof-country"
+                    type="text"
+                    value={countryOfResidence}
+                    onChange={(e) => {
+                      setCountryOfResidence(e.target.value);
+                      markDirty();
+                    }}
+                    placeholder="Nigeria"
+                  />
+                </FieldGroup>
+              </div>
+
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-4">
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-education">Education level</FieldLabel>
+                  <Select
+                    id="prof-education"
+                    value={educationLevel}
+                    onChange={(e) => {
+                      setEducationLevel(e.target.value);
+                      markDirty();
+                    }}
+                  >
+                    {EDUCATION_LEVELS.map((opt) => (
+                      <option key={opt.value || 'empty'} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </Select>
+                </FieldGroup>
+
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-level">Current level</FieldLabel>
+                  <Select
+                    id="prof-level"
+                    value={level}
+                    onChange={(e) => {
+                      setLevel(e.target.value);
+                      markDirty();
+                    }}
+                  >
+                    <option value="">Select level</option>
+                    {levelOptions.map((lvl) => (
+                      <option key={lvl} value={lvl}>
+                        {lvl}
+                      </option>
+                    ))}
+                  </Select>
+                </FieldGroup>
+              </div>
+
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-institution">Institution</FieldLabel>
+                <Input
                   id="prof-institution"
                   type="text"
                   value={institution}
@@ -412,15 +475,12 @@ export function ProfileScreen({
                     markDirty();
                   }}
                   placeholder="University of Lagos"
-                  className={inputClass}
                 />
-              </div>
+              </FieldGroup>
 
-              <div className="sm:col-span-2">
-                <label htmlFor="prof-course" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Course
-                </label>
-                <input
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-course">Course</FieldLabel>
+                <Input
                   id="prof-course"
                   type="text"
                   value={course}
@@ -429,51 +489,44 @@ export function ProfileScreen({
                     markDirty();
                   }}
                   placeholder="Computer Science"
-                  className={inputClass}
                 />
+              </FieldGroup>
+
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-4">
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-cgpa">CGPA</FieldLabel>
+                  <Input
+                    id="prof-cgpa"
+                    type="text"
+                    inputMode="decimal"
+                    value={cgpa}
+                    onChange={(e) => {
+                      setCgpa(e.target.value);
+                      markDirty();
+                    }}
+                    placeholder="4.20"
+                  />
+                </FieldGroup>
+
+                <FieldGroup>
+                  <FieldLabel htmlFor="prof-cgpa-scale">Scale</FieldLabel>
+                  <Select
+                    id="prof-cgpa-scale"
+                    value={cgpaScale}
+                    onChange={(e) => {
+                      setCgpaScale(e.target.value);
+                      markDirty();
+                    }}
+                  >
+                    <option value="5.0">out of 5.0</option>
+                    <option value="4.0">out of 4.0</option>
+                  </Select>
+                </FieldGroup>
               </div>
 
-              <div>
-                <label htmlFor="prof-cgpa" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  CGPA
-                </label>
-                <input
-                  id="prof-cgpa"
-                  type="text"
-                  inputMode="decimal"
-                  value={cgpa}
-                  onChange={(e) => {
-                    setCgpa(e.target.value);
-                    markDirty();
-                  }}
-                  placeholder="4.20"
-                  className={inputClass}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="prof-cgpa-scale" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Scale
-                </label>
-                <select
-                  id="prof-cgpa-scale"
-                  value={cgpaScale}
-                  onChange={(e) => {
-                    setCgpaScale(e.target.value);
-                    markDirty();
-                  }}
-                  className={selectClass}
-                >
-                  <option value="5.0">out of 5.0</option>
-                  <option value="4.0">out of 4.0</option>
-                </select>
-              </div>
-
-              <div className="sm:col-span-2">
-                <label htmlFor="prof-grad-year" className="block font-heading text-[16px] text-[var(--oya-text)] mb-1.5">
-                  Graduation year
-                </label>
-                <input
+              <FieldGroup>
+                <FieldLabel htmlFor="prof-grad-year">Graduation year</FieldLabel>
+                <Input
                   id="prof-grad-year"
                   type="text"
                   inputMode="numeric"
@@ -483,88 +536,109 @@ export function ProfileScreen({
                     markDirty();
                   }}
                   placeholder="2027"
-                  className={inputClass}
                 />
-              </div>
-            </div>
-          </section>
-
-          {error && (
-            <div
-              role="alert"
-              className="rounded-[12px] bg-[var(--oya-surface)] border border-[#f06543] p-4 text-[16px] text-[var(--oya-text)]"
-            >
-              {error}
-            </div>
-          )}
-
-          <div className="space-y-3">
-            <button
-              type="submit"
-              disabled={saveState === 'saving'}
-              className="w-full min-h-[52px] rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px] px-5 py-3 hover:opacity-95 disabled:opacity-60"
-            >
-              {saveState === 'saving'
-                ? 'Saving…'
-                : saveState === 'saved'
-                  ? 'Saved'
-                  : 'Save changes'}
-            </button>
-
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="w-full min-h-[48px] rounded-[12px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-text)] font-heading text-[16px] px-5 py-2.5 hover:bg-[var(--oya-surface)]"
-            >
-              {isDemo ? 'Exit sample mode' : 'Sign out'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDeleteDialogOpen(true)}
-              className="w-full min-h-[48px] rounded-[12px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-muted)] font-heading text-[16px] px-5 py-2.5 hover:text-[var(--oya-text)] hover:border-[var(--oya-text)]"
-            >
-              Delete my account
-            </button>
+              </FieldGroup>
+            </Card>
           </div>
-        </form>
-      </div>
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mt-6 rounded-[14px] border border-[#f06543] bg-[var(--card)] px-4 py-3 text-[16px] text-[var(--text)]"
+          >
+            {error}
+          </div>
+        )}
+
+        {saveState === 'saved' && !error && (
+          <div
+            role="status"
+            className="mt-6 rounded-[14px] border border-[#4cb944] bg-[var(--card)] px-4 py-3 text-[16px] text-[var(--text)]"
+          >
+            Your changes have been saved.
+          </div>
+        )}
+
+        <div className="mt-6 flex justify-end">
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={saveState === 'saving'}
+            className="h-[56px] w-full min-[900px]:w-auto min-[900px]:min-w-[240px]"
+          >
+            {saveState === 'saving'
+              ? 'Saving…'
+              : saveState === 'saved'
+                ? 'Saved'
+                : 'Save changes'}
+          </Button>
+        </div>
+      </form>
+
+      <Card aria-labelledby="prof-account-heading" className="mt-[40px]">
+        <CardTitle id="prof-account-heading">Account</CardTitle>
+        <div className="grid grid-cols-1 gap-3 min-[640px]:grid-cols-2">
+          <Button
+            type="button"
+            variant="secondary"
+            fullWidth
+            onClick={onSignOut}
+            className="h-[56px]"
+          >
+            {isDemo ? 'Exit sample mode' : 'Sign out'}
+          </Button>
+
+          <button
+            type="button"
+            onClick={() => setDeleteDialogOpen(true)}
+            className="inline-flex h-[56px] w-full items-center justify-center rounded-[14px] border-[1.5px] border-[#f06543] bg-transparent px-5 text-[17px] font-bold leading-none text-[var(--text)] transition-colors duration-150 hover:bg-[#f06543]/10 active:translate-y-[1px] disabled:opacity-60"
+          >
+            Delete my account
+          </button>
+        </div>
+      </Card>
 
       {deleteDialogOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-account-title"
-          className="fixed inset-0 z-50 bg-[#0e1621]/70 flex items-center justify-center p-5"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0e1621]/70 p-5"
         >
-          <div className="w-full max-w-[390px] bg-[var(--oya-bg)] rounded-[20px] border border-[var(--oya-border)] p-5 space-y-4">
-            <h2 id="delete-account-title" className="font-heading text-[24px] text-[var(--oya-text)]">
+          <div className="w-full max-w-[390px] space-y-4 rounded-[24px] border border-[var(--border)] bg-[var(--card)] p-6">
+            <h2
+              id="delete-account-title"
+              className="m-0 font-heading text-[24px] leading-[1.2] text-[var(--text)]"
+            >
               Delete your account?
             </h2>
-            <p className="text-[16px] text-[var(--oya-muted)] leading-relaxed">
+            <p className="m-0 text-[16px] leading-[1.5] text-[var(--muted)]">
               This permanently deletes all your saved opportunities, reminders, and profile details. You cannot undo this.
             </p>
-            <div className="space-y-2 pt-1">
-              <button
+            <div className="flex flex-col gap-2.5 pt-1">
+              <Button
                 type="button"
+                variant="primary"
+                fullWidth
                 disabled={deleting}
                 onClick={handleConfirmDelete}
-                className="w-full min-h-[48px] rounded-[12px] bg-[var(--oya-text)] text-[var(--oya-bg)] font-heading text-[16px] px-5 py-2.5 disabled:opacity-60"
               >
                 {deleting ? 'Deleting…' : 'Yes, delete my account'}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                variant="secondary"
+                fullWidth
                 disabled={deleting}
                 onClick={() => setDeleteDialogOpen(false)}
-                className="w-full min-h-[48px] rounded-[12px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-text)] font-heading text-[16px] px-5 py-2.5 hover:bg-[var(--oya-surface)]"
               >
                 Cancel
-              </button>
+              </Button>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </AppShell>
   );
 }

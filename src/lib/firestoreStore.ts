@@ -21,6 +21,7 @@ import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { computeReminderSchedule } from './deadline';
 import type {
+  EligibilityOverrideValue,
   Opportunity,
   OpportunityCategory,
   OpportunityStatus,
@@ -65,6 +66,17 @@ function mapOpportunityDoc(id: string, data: DocumentData): Opportunity {
     deadlineConfidence: data.deadlineConfidence || 'none',
     opensAt: data.opensAt ? String(data.opensAt) : null,
     benefits: String(data.benefits || ''),
+    eligibility: Array.isArray(data.eligibility) ? data.eligibility.map(String) : undefined,
+    eligibilityOverrides:
+      data.eligibilityOverrides && typeof data.eligibilityOverrides === 'object'
+        ? Object.fromEntries(
+            Object.entries(data.eligibilityOverrides as Record<string, unknown>).filter(
+              (entry): entry is [string, EligibilityOverrideValue] =>
+                entry[1] === 'meets' || entry[1] === 'does_not_meet'
+            )
+          )
+        : undefined,
+    skills: Array.isArray(data.skills) ? data.skills.map(String) : undefined,
     requirements: Array.isArray(data.requirements) ? data.requirements.map(String) : [],
     completedRequirements: Array.isArray(data.completedRequirements)
       ? data.completedRequirements.map(String)
@@ -130,6 +142,7 @@ export async function ensureUserProfile(
       cgpa: d.cgpa ? String(d.cgpa) : undefined,
       cgpaScale: d.cgpaScale ? String(d.cgpaScale) : undefined,
       graduationYear: d.graduationYear ? String(d.graduationYear) : undefined,
+      is_admin: d.is_admin === true,
     };
   }
 
@@ -283,10 +296,29 @@ export async function createOpportunityWithReminders(
   const oppId = oppRef.id;
   const batch = writeBatch(db);
 
+  const sanitizedEligibility = (input.eligibility || [])
+    .map((e) => e.trim().slice(0, 300))
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const sanitizedSkills = (input.skills || [])
+    .map((s) => s.trim().slice(0, 300))
+    .filter(Boolean)
+    .slice(0, 25);
+
   const sanitizedRequirements = input.requirements
     .map((r) => r.trim().slice(0, 300))
     .filter(Boolean)
     .slice(0, 25);
+
+  const sanitizedOverrides: Record<string, EligibilityOverrideValue> = {};
+  if (input.eligibilityOverrides) {
+    for (const [k, v] of Object.entries(input.eligibilityOverrides).slice(0, 25)) {
+      if (/^[a-zA-Z0-9_]+$/.test(k) && (v === 'meets' || v === 'does_not_meet')) {
+        sanitizedOverrides[k] = v;
+      }
+    }
+  }
 
   batch.set(oppRef, {
     userId: uid,
@@ -298,6 +330,11 @@ export async function createOpportunityWithReminders(
     deadlineConfidence: input.deadlineConfidence,
     opensAt: input.opensAt ? input.opensAt.trim().slice(0, 60) : null,
     benefits: input.benefits.trim().slice(0, 2000),
+    eligibility: sanitizedEligibility,
+    ...(Object.keys(sanitizedOverrides).length > 0
+      ? { eligibilityOverrides: sanitizedOverrides }
+      : {}),
+    skills: sanitizedSkills,
     requirements: sanitizedRequirements,
     completedRequirements: (input.completedRequirements || [])
       .map((r) => r.trim().slice(0, 300))
@@ -352,6 +389,8 @@ export async function updateOpportunityDetails(
     deadlineConfidence: Opportunity['deadlineConfidence'];
     opensAt: string | null;
     benefits: string;
+    eligibility: string[];
+    skills?: string[];
     requirements: string[];
     applicationUrl: string;
   },
@@ -370,6 +409,8 @@ export async function updateOpportunityDetails(
     deadlineConfidence: updates.deadlineConfidence,
     opensAt: updates.opensAt ? updates.opensAt.trim().slice(0, 60) : null,
     benefits: updates.benefits.trim().slice(0, 2000),
+    eligibility: updates.eligibility.map((e) => e.trim().slice(0, 300)).filter(Boolean).slice(0, 6),
+    skills: (updates.skills || []).map((s) => s.trim().slice(0, 300)).filter(Boolean).slice(0, 25),
     requirements: updates.requirements.map((r) => r.trim().slice(0, 300)).filter(Boolean).slice(0, 25),
     applicationUrl: updates.applicationUrl.trim().slice(0, 1000),
     updatedAt: serverTimestamp(),
@@ -434,6 +475,28 @@ export async function updateOpportunityChecklist(
   try {
     await updateDoc(oppRef, {
       completedRequirements: sanitized,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateOpportunityEligibilityOverrides(
+  oppId: string,
+  overrides: Record<string, EligibilityOverrideValue>
+): Promise<void> {
+  const path = `opportunities/${oppId}`;
+  const oppRef = doc(db, 'opportunities', oppId);
+  const sanitized: Record<string, EligibilityOverrideValue> = {};
+  for (const [k, v] of Object.entries(overrides).slice(0, 25)) {
+    if (/^[a-zA-Z0-9_]+$/.test(k) && (v === 'meets' || v === 'does_not_meet')) {
+      sanitized[k] = v;
+    }
+  }
+  try {
+    await updateDoc(oppRef, {
+      eligibilityOverrides: sanitized,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

@@ -1,15 +1,24 @@
-import { useEffect, useState } from 'react';
-import { CheckSquare, List, Plus } from 'lucide-react';
+import { DateTime } from 'luxon';
 import {
   formatCategoryLabel,
   getCountdownDisplay,
   groupOpportunities,
 } from '../lib/deadline';
+import { useLiveNow } from '../lib/useLiveNow';
 import type { EffectiveTheme } from '../lib/theme';
 import { deriveFirstName } from '../lib/timezones';
 import type { Opportunity, OpportunityCategory, UserProfile } from '../types';
-import { Logo } from './Logo';
-import { ThemeToggle } from './ThemeToggle';
+import { AppShell } from './AppShell';
+import {
+  Button,
+  Card,
+  CardTitle,
+  ChevronRightIcon,
+  CountdownTile,
+  FilterChip as ChipButton,
+  PageHeading,
+  type CountdownTileState,
+} from './ui';
 
 export type FilterChip = 'all' | 'scholarship' | 'internship' | 'job' | 'grant';
 
@@ -47,7 +56,6 @@ export function TrackerScreen({
   filter,
   onFilterChange,
   profile,
-  photoURL,
   isDemo,
   effectiveTheme,
   onToggleTheme,
@@ -56,30 +64,26 @@ export function TrackerScreen({
   onOpenProfile,
   onUndoApplied,
 }: TrackerScreenProps) {
-  const [photoFailed, setPhotoFailed] = useState(false);
-
-  useEffect(() => {
-    setPhotoFailed(false);
-  }, [photoURL]);
-
   const tz = profile?.timezone || 'Africa/Lagos';
+  const nowIso = useLiveNow(opportunities.map((o) => (o.status === 'saved' ? o.deadlineAt : null)));
   const firstName =
     profile?.firstName?.trim() ||
     deriveFirstName(profile?.fullName, profile?.email);
-  const initial = firstName.charAt(0).toUpperCase() || 'O';
 
   const filteredOpps =
     filter === 'all'
       ? opportunities
       : opportunities.filter((o) => o.category === (filter as OpportunityCategory));
 
-  const grouped = groupOpportunities(filteredOpps);
+  const grouped = groupOpportunities(filteredOpps, nowIso);
   const appliedList = filteredOpps
     .filter((o) => o.status === 'applied')
     .sort((a, b) => (b.appliedAt || b.createdAt).localeCompare(a.appliedAt || a.createdAt));
 
   // Real summary counts (from all opportunities, unfiltered)
-  const allGrouped = groupOpportunities(opportunities);
+  const allGrouped = groupOpportunities(opportunities, nowIso);
+  const allTrackerCount =
+    allGrouped.thisWeek.length + allGrouped.later.length + allGrouped.closed.length;
   const allAppliedCount = opportunities.filter((o) => o.status === 'applied').length;
   const weekCount = allGrouped.thisWeek.length;
   const summaryLine =
@@ -94,121 +98,63 @@ export function TrackerScreen({
         }`;
 
   return (
-    <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] pb-24 lg:pb-10">
-      <div className="w-full max-w-[430px] lg:max-w-5xl mx-auto px-5 pt-5">
-        {/* Top bar */}
-        <header className="flex items-center justify-between gap-2 sm:gap-4 mb-6">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-            <Logo size="md" />
-            {isDemo && (
-              <span className="text-[14px] text-[var(--oya-muted)] whitespace-nowrap truncate">
-                · Sample mode
-              </span>
-            )}
-          </div>
+    <AppShell
+      activeNav={activeTab}
+      onNavigate={(nav) => {
+        if (nav === 'profile') {
+          onOpenProfile();
+        } else {
+          onTabChange(nav);
+        }
+      }}
+      onOpenAdd={onOpenAdd}
+      trackerCount={allTrackerCount}
+      appliedCount={allAppliedCount}
+      profile={profile}
+      effectiveTheme={effectiveTheme}
+      onToggleTheme={onToggleTheme}
+    >
+      {/* Greeting / Page title */}
+      <section>
+        {activeTab === 'tracker' ? (
+          <PageHeading before="Hi " accentWord={firstName} />
+        ) : (
+          <PageHeading accentWord="Applied" />
+        )}
+        <p className="m-0 mt-2 text-[18px] leading-[1.45] text-[var(--muted)]">
+          {activeTab === 'tracker'
+            ? summaryLine
+            : `${appliedList.length} ${appliedList.length === 1 ? 'application' : 'applications'} submitted.`}
+          {isDemo && <span className="whitespace-nowrap"> · Sample mode</span>}
+        </p>
+      </section>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            {/* Desktop navigation */}
-            <nav className="hidden lg:flex items-center gap-2 mr-1" aria-label="Main navigation">
-              <button
-                type="button"
-                onClick={() => onTabChange('tracker')}
-                className={`min-h-[44px] px-4 rounded-[12px] font-heading text-[16px] whitespace-nowrap transition-colors ${
-                  activeTab === 'tracker'
-                    ? 'bg-[var(--oya-text)] text-[var(--oya-bg)]'
-                    : 'text-[var(--oya-muted)] hover:bg-[var(--oya-surface)] hover:text-[var(--oya-text)]'
-                }`}
-              >
-                Tracker
-              </button>
-              <button
-                type="button"
-                onClick={() => onTabChange('applied')}
-                className={`min-h-[44px] px-4 rounded-[12px] font-heading text-[16px] whitespace-nowrap transition-colors ${
-                  activeTab === 'applied'
-                    ? 'bg-[var(--oya-text)] text-[var(--oya-bg)]'
-                    : 'text-[var(--oya-muted)] hover:bg-[var(--oya-surface)] hover:text-[var(--oya-text)]'
-                }`}
-              >
-                Applied ({allAppliedCount})
-              </button>
-              <button
-                type="button"
-                onClick={onOpenAdd}
-                className="min-h-[44px] px-4 rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px] whitespace-nowrap flex items-center gap-2 hover:opacity-95"
-              >
-                <Plus className="w-4 h-4" aria-hidden="true" />
-                Add opportunity
-              </button>
-            </nav>
+      {/* Filter chips */}
+      <div
+        className="-mx-[clamp(20px,3vw,48px)] mt-7 flex items-center gap-2 overflow-x-auto px-[clamp(20px,3vw,48px)] pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden min-[900px]:mx-0 min-[900px]:flex-wrap min-[900px]:px-0"
+        role="group"
+        aria-label="Filter opportunities by category"
+      >
+        {FILTER_OPTIONS.map((opt) => (
+          <ChipButton
+            key={opt.id}
+            active={filter === opt.id}
+            onClick={() => onFilterChange(opt.id)}
+            className="shrink-0 whitespace-nowrap"
+          >
+            {opt.label}
+          </ChipButton>
+        ))}
+      </div>
 
-            <ThemeToggle effectiveTheme={effectiveTheme} onToggle={onToggleTheme} />
-
-            <button
-              type="button"
-              onClick={onOpenProfile}
-              aria-label="Open profile and reminder settings"
-              className="min-w-[44px] min-h-[44px] w-11 h-11 rounded-full bg-[var(--oya-surface)] border border-[var(--oya-border)] text-[var(--oya-text)] font-heading text-[16px] flex items-center justify-center overflow-hidden hover:border-[var(--oya-text)] transition-colors shrink-0"
-            >
-              {photoURL && !photoFailed ? (
-                <img
-                  src={photoURL}
-                  alt={firstName}
-                  referrerPolicy="no-referrer"
-                  onError={() => setPhotoFailed(true)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                initial
-              )}
-            </button>
-          </div>
-        </header>
-
-        {/* Greeting */}
-        <section className="mb-5">
-          <h1 className="font-heading text-[32px] leading-tight text-[var(--oya-text)]">
-            {activeTab === 'tracker' ? `Hi ${firstName}` : 'Applied'}
-          </h1>
-          <p className="text-[16px] text-[var(--oya-muted)] mt-1">
-            {activeTab === 'tracker'
-              ? summaryLine
-              : `${appliedList.length} ${appliedList.length === 1 ? 'application' : 'applications'} submitted.`}
-          </p>
-        </section>
-
-        {/* Filter chips */}
-        <div
-          className="flex items-center gap-2 overflow-x-auto pb-2 mb-6 -mx-5 px-5 lg:mx-0 lg:px-0"
-          role="tablist"
-          aria-label="Filter opportunities by category"
-        >
-          {FILTER_OPTIONS.map((opt) => {
-            const active = filter === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => onFilterChange(opt.id)}
-                className={`min-h-[44px] px-4 rounded-[20px] text-[16px] font-heading whitespace-nowrap shrink-0 transition-colors ${
-                  active
-                    ? 'bg-[var(--oya-text)] text-[var(--oya-bg)] border border-[var(--oya-text)]'
-                    : 'bg-[var(--oya-bg)] text-[var(--oya-text)] border border-[var(--oya-border)] hover:bg-[var(--oya-surface)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Loading state */}
+      {/* Content */}
+      <div className="mt-7">
         {loading ? (
-          <div className="bg-[var(--oya-surface)] rounded-[20px] p-6 text-[16px] text-[var(--oya-muted)]">
-            Loading your saved opportunities...
-          </div>
+          <Card>
+            <p className="m-0 text-[17px] text-[var(--muted)]">
+              Loading your saved opportunities...
+            </p>
+          </Card>
         ) : activeTab === 'applied' ? (
           <AppliedSection
             items={appliedList}
@@ -223,6 +169,7 @@ export function TrackerScreen({
             later={grouped.later}
             closed={grouped.closed}
             timezone={tz}
+            nowIso={nowIso}
             onSelect={onSelectOpportunity}
             onOpenAdd={onOpenAdd}
             hasFilter={filter !== 'all'}
@@ -230,48 +177,7 @@ export function TrackerScreen({
           />
         )}
       </div>
-
-      {/* Mobile fixed bottom navigation bar (hidden on lg desktop) */}
-      <nav
-        aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--oya-bg)] border-t border-[var(--oya-border)]"
-      >
-        <div className="max-w-[430px] mx-auto px-6 h-[68px] grid grid-cols-3 items-center">
-          <button
-            type="button"
-            onClick={() => onTabChange('tracker')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              activeTab === 'tracker' ? 'text-[var(--oya-text)]' : 'text-[var(--oya-muted)]'
-            }`}
-          >
-            <List className="w-5 h-5" aria-hidden="true" />
-            <span className="font-heading text-[14px] leading-none">Tracker</span>
-          </button>
-
-          <div className="flex items-center justify-center">
-            <button
-              type="button"
-              onClick={onOpenAdd}
-              aria-label="Add opportunity"
-              className="w-14 h-14 -mt-5 rounded-full bg-[#246eb9] text-[#fdfffc] flex items-center justify-center border-4 border-[var(--oya-bg)] hover:opacity-95 active:scale-95 transition-transform"
-            >
-              <Plus className="w-7 h-7" aria-hidden="true" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onTabChange('applied')}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              activeTab === 'applied' ? 'text-[var(--oya-text)]' : 'text-[var(--oya-muted)]'
-            }`}
-          >
-            <CheckSquare className="w-5 h-5" aria-hidden="true" />
-            <span className="font-heading text-[14px] leading-none">Applied</span>
-          </button>
-        </div>
-      </nav>
-    </div>
+    </AppShell>
   );
 }
 
@@ -280,6 +186,7 @@ function TrackerGroups({
   later,
   closed,
   timezone,
+  nowIso,
   onSelect,
   onOpenAdd,
   hasFilter,
@@ -289,6 +196,7 @@ function TrackerGroups({
   later: Opportunity[];
   closed: Opportunity[];
   timezone: string;
+  nowIso: string;
   onSelect: (opp: Opportunity) => void;
   onOpenAdd: () => void;
   hasFilter: boolean;
@@ -296,126 +204,174 @@ function TrackerGroups({
 }) {
   if (thisWeek.length === 0 && later.length === 0 && closed.length === 0) {
     return (
-      <div className="bg-[var(--oya-surface)] rounded-[20px] p-6 border border-[var(--oya-border)]">
-        <h2 className="font-heading text-[20px] text-[var(--oya-text)] mb-2">
+      <Card>
+        <CardTitle>
           {hasFilter ? 'Nothing in this category yet' : 'No opportunities saved yet'}
-        </h2>
-        <p className="text-[16px] text-[var(--oya-muted)] mb-5">
+        </CardTitle>
+        <p className="m-0 text-[17px] text-[var(--muted)]">
           {hasFilter
             ? 'Try another filter or add a new opportunity.'
             : 'Paste a scholarship, internship, job, or grant post from WhatsApp and we will track the deadline for you.'}
         </p>
-        {hasFilter ? (
-          <button
-            type="button"
-            onClick={onClearFilter}
-            className="min-h-[48px] px-5 rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px]"
-          >
-            Show all opportunities
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={onOpenAdd}
-            className="min-h-[48px] px-5 rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px]"
-          >
-            Add an opportunity
-          </button>
-        )}
-      </div>
+        <div>
+          {hasFilter ? (
+            <Button variant="primary" onClick={onClearFilter}>
+              Show all opportunities
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={onOpenAdd}>
+              Add an opportunity
+            </Button>
+          )}
+        </div>
+      </Card>
     );
   }
 
+  let runningIndex = 0;
+  const groups = [
+    { id: 'heading-this-week', label: 'This week', items: thisWeek },
+    { id: 'heading-later', label: 'Later', items: later },
+    { id: 'heading-closed', label: 'Closed', items: closed },
+  ].filter((g) => g.items.length > 0);
+
   return (
-    <div className="space-y-6">
-      {thisWeek.length > 0 && (
-        <section aria-labelledby="heading-this-week">
-          <h2 id="heading-this-week" className="font-heading text-[20px] text-[var(--oya-text)] mb-3">
-            This week
-          </h2>
-          <div className="bg-[var(--oya-surface)] rounded-[20px] p-3 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            {thisWeek.map((opp) => (
-              <OpportunityRow key={opp.id} opp={opp} timezone={timezone} onSelect={onSelect} />
-            ))}
+    <div className="flex flex-col gap-7">
+      {groups.map((group) => (
+        <section key={group.id} aria-labelledby={group.id}>
+          <div className="mb-3 flex items-baseline gap-2.5">
+            <h2
+              id={group.id}
+              className="m-0 font-heading text-[22px] leading-[1.2] text-[var(--text)]"
+            >
+              {group.label}
+            </h2>
+            <span className="text-[17px] text-[var(--muted)] tabular-nums">
+              {group.items.length}
+            </span>
           </div>
-        </section>
-      )}
 
-      {later.length > 0 && (
-        <section aria-labelledby="heading-later">
-          <h2 id="heading-later" className="font-heading text-[20px] text-[var(--oya-text)] mb-3">
-            Later
-          </h2>
-          <div className="bg-[var(--oya-surface)] rounded-[20px] p-3 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            {later.map((opp) => (
-              <OpportunityRow key={opp.id} opp={opp} timezone={timezone} onSelect={onSelect} />
-            ))}
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,380px),1fr))] gap-3">
+            {group.items.map((opp) => {
+              const idx = runningIndex;
+              runningIndex += 1;
+              return (
+                <OpportunityRow
+                  key={opp.id}
+                  opp={opp}
+                  timezone={timezone}
+                  nowIso={nowIso}
+                  index={idx}
+                  onSelect={onSelect}
+                />
+              );
+            })}
           </div>
         </section>
-      )}
-
-      {closed.length > 0 && (
-        <section aria-labelledby="heading-closed">
-          <h2 id="heading-closed" className="font-heading text-[20px] text-[var(--oya-muted)] mb-3">
-            Closed
-          </h2>
-          <div className="bg-[var(--oya-surface)] rounded-[20px] p-3 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            {closed.map((opp) => (
-              <OpportunityRow key={opp.id} opp={opp} timezone={timezone} onSelect={onSelect} />
-            ))}
-          </div>
-        </section>
-      )}
+      ))}
     </div>
   );
+}
+
+function getClosedMeta(
+  deadlineAt: string | null,
+  timezone: string,
+  nowIso: string
+): { shortDate: string; metaSuffix: string } {
+  if (!deadlineAt) {
+    return { shortDate: 'Past', metaSuffix: "closed. You didn't apply." };
+  }
+  const dl = DateTime.fromISO(deadlineAt, { zone: 'utc' }).setZone(timezone);
+  const now = DateTime.fromISO(nowIso, { zone: 'utc' }).setZone(timezone);
+  if (!dl.isValid) {
+    return { shortDate: 'Past', metaSuffix: "closed. You didn't apply." };
+  }
+  const shortDate = dl.toFormat('d MMM');
+  const daysAgo = Math.max(0, Math.floor(now.diff(dl, 'days').days));
+  if (daysAgo === 0) {
+    return { shortDate, metaSuffix: "closed today. You didn't apply." };
+  }
+  return {
+    shortDate,
+    metaSuffix: `closed ${daysAgo} ${daysAgo === 1 ? 'day' : 'days'} ago. You didn't apply.`,
+  };
 }
 
 function OpportunityRow({
   opp,
   timezone,
+  nowIso,
+  index,
   onSelect,
 }: {
   opp: Opportunity;
   timezone: string;
+  nowIso: string;
+  index: number;
   onSelect: (opp: Opportunity) => void;
 }) {
-  const countdown = getCountdownDisplay(opp.deadlineAt, timezone);
+  const countdown = getCountdownDisplay(opp.deadlineAt, timezone, nowIso);
   const typeLabel = formatCategoryLabel(opp.category);
+  const isClosed = countdown.isClosed || opp.status === 'closed';
 
-  let tileClasses = 'bg-[var(--oya-surface)] text-[var(--oya-text)]';
-  if (countdown.isUrgent) {
-    tileClasses = 'bg-[#f06543] text-[#17253a]';
+  let tileState: CountdownTileState = 'normal';
+  let tileValue = countdown.value;
+  let tileLabel = countdown.unit;
+  let metaLine = `${typeLabel}, ${countdown.closesLine}`;
+
+  if (isClosed) {
+    const closedInfo = getClosedMeta(opp.deadlineAt, timezone, nowIso);
+    tileState = 'closed';
+    tileValue = 'Closed';
+    tileLabel = closedInfo.shortDate;
+    metaLine = `${typeLabel}, ${closedInfo.metaSuffix}`;
+  } else if (countdown.kind === 'hours') {
+    tileState = 'urgent';
+    tileValue = countdown.value;
+    tileLabel = 'left';
+  } else if (countdown.kind === 'soon' && countdown.parts && countdown.parts.length >= 3) {
+    tileState = countdown.isWithinThreeDays ? 'urgent' : 'normal';
+    tileValue = `${countdown.parts[0].num}d ${countdown.parts[1].num}h`;
+    tileLabel = `${countdown.parts[2].num}m left`;
+  } else if (countdown.kind === 'days') {
+    tileState = 'normal';
+    tileValue = countdown.value;
+    tileLabel = 'days left';
   } else if (countdown.kind === 'none') {
-    tileClasses = 'bg-[#f5ee9e] text-[#17253a]';
-  } else if (countdown.isClosed) {
-    tileClasses = 'bg-[var(--oya-surface)] text-[var(--oya-muted)]';
+    tileState = 'normal';
+    tileValue = '?';
+    tileLabel = 'add date';
   }
 
   return (
     <button
       type="button"
       onClick={() => onSelect(opp)}
-      className="w-full min-h-[76px] text-left bg-[var(--oya-bg)] rounded-[12px] p-2.5 sm:p-3 border border-[var(--oya-border)] flex items-center gap-3 hover:border-[var(--oya-text)] transition-colors"
+      style={{ ['--oa-delay' as string]: `${Math.min(index, 12) * 60}ms` }}
+      className="oa-rise flex min-h-[96px] w-full items-center gap-[14px] rounded-[18px] border border-[var(--border)] bg-[var(--card)] p-[14px] text-left transition-colors duration-150 hover:border-[var(--borderStrong)]"
     >
-      <div
-        className={`w-[66px] h-[64px] shrink-0 rounded-[12px] flex flex-col items-center justify-center px-1.5 ${tileClasses}`}
-      >
-        <span className="font-heading text-[24px] leading-none tabular-nums">
-          {countdown.value}
-        </span>
-        <span className="text-[13px] font-bold leading-tight mt-1 text-center">
-          {countdown.unit}
-        </span>
-      </div>
+      <CountdownTile
+        state={tileState}
+        value={tileValue}
+        label={tileLabel}
+        size="lg"
+        ariaLabel={isClosed ? `Closed` : countdown.liveText}
+      />
 
       <div className="min-w-0 flex-1">
-        <p className="font-heading text-[17px] leading-snug text-[var(--oya-text)]">
+        <p
+          className={`m-0 text-[17px] font-bold leading-[1.3] ${
+            isClosed ? 'text-[var(--muted)]' : 'text-[var(--text)]'
+          }`}
+        >
           {opp.title}
         </p>
-        <p className="text-[16px] text-[var(--oya-muted)] mt-0.5 leading-snug">
-          {typeLabel}, {countdown.closesLine}
+        <p className="m-0 mt-1 text-[15px] leading-[1.35] text-[var(--muted)] tabular-nums">
+          {metaLine}
         </p>
       </div>
+
+      <ChevronRightIcon className="h-5 w-5 shrink-0 text-[var(--muted)]" />
     </button>
   );
 }
@@ -435,27 +391,23 @@ function AppliedSection({
 }) {
   if (items.length === 0) {
     return (
-      <div className="bg-[var(--oya-surface)] rounded-[20px] p-6 border border-[var(--oya-border)]">
-        <h2 className="font-heading text-[20px] text-[var(--oya-text)] mb-2">
-          No applications marked yet
-        </h2>
-        <p className="text-[16px] text-[var(--oya-muted)] mb-5">
+      <Card>
+        <CardTitle>No applications marked yet</CardTitle>
+        <p className="m-0 text-[17px] text-[var(--muted)]">
           Once you submit an application, open it in your Tracker and tap &ldquo;I&apos;ve applied&rdquo; to move it here.
         </p>
-        <button
-          type="button"
-          onClick={onOpenAdd}
-          className="min-h-[48px] px-5 rounded-[12px] bg-[#246eb9] text-[#fdfffc] font-heading text-[16px]"
-        >
-          Add an opportunity
-        </button>
-      </div>
+        <div>
+          <Button variant="primary" onClick={onOpenAdd}>
+            Add an opportunity
+          </Button>
+        </div>
+      </Card>
     );
   }
 
   return (
-    <div className="bg-[var(--oya-surface)] rounded-[20px] p-3 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-      {items.map((opp) => {
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,380px),1fr))] gap-3">
+      {items.map((opp, index) => {
         const typeLabel = formatCategoryLabel(opp.category);
         const appliedDate = opp.appliedAt
           ? new Date(opp.appliedAt).toLocaleDateString('en-GB', {
@@ -467,28 +419,32 @@ function AppliedSection({
         return (
           <div
             key={opp.id}
-            className="bg-[var(--oya-applied-bg)] rounded-[12px] p-3.5 border border-[var(--oya-border)] flex items-center justify-between gap-3"
+            style={{ ['--oa-delay' as string]: `${Math.min(index, 12) * 60}ms` }}
+            className="oa-rise flex min-h-[96px] w-full items-center gap-[14px] rounded-[18px] border border-[var(--border)] bg-[var(--card)] p-[14px]"
           >
             <button
               type="button"
               onClick={() => onSelect(opp)}
-              className="min-w-0 flex-1 text-left min-h-[44px]"
+              className="flex min-w-0 flex-1 items-center gap-[14px] text-left"
             >
-              <p className="font-heading text-[17px] leading-snug text-[var(--oya-applied-text)]">
-                {opp.title}
-              </p>
-              <p className="text-[16px] text-[var(--oya-applied-text)] mt-0.5">
-                {typeLabel} · Applied {appliedDate}
-              </p>
+              <CountdownTile state="applied" size="lg" ariaLabel="Applied" />
+              <div className="min-w-0 flex-1">
+                <p className="m-0 text-[17px] font-bold leading-[1.3] text-[var(--text)]">
+                  {opp.title}
+                </p>
+                <p className="m-0 mt-1 text-[15px] leading-[1.35] text-[var(--muted)] tabular-nums">
+                  {typeLabel}, applied {appliedDate}
+                </p>
+              </div>
             </button>
 
-            <button
-              type="button"
+            <Button
+              variant="secondary"
               onClick={() => onUndo(opp)}
-              className="min-h-[44px] px-3.5 rounded-[8px] bg-[var(--oya-bg)] border border-[var(--oya-border)] text-[var(--oya-applied-text)] font-heading text-[15px] shrink-0 hover:bg-[var(--oya-surface)]"
+              className="!min-h-[44px] shrink-0 !px-4 !text-[15px]"
             >
               Undo
-            </button>
+            </Button>
           </div>
         );
       })}

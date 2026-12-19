@@ -6,8 +6,14 @@ import {
   sanitizeHttpUrl,
   selectRequirementsForEmail,
 } from './emailTemplate.ts';
+import {
+  describeGmailSmtpError,
+  getGmailSmtpConfig,
+  getMissingGmailConfigMessage,
+  isValidRecipientEmail,
+} from './mailer.ts';
 import { describeRemindersDbError, validateRemindersDbUrl } from './remindersDb.ts';
-import { isCronSecretMatch } from './remindersService.ts';
+import { isCronSecretMatch, validateTestReminderAccess } from './remindersService.ts';
 
 test('escapeHtml and sanitizeHttpUrl block unsafe HTML and javascript: URLs', () => {
   assert.equal(escapeHtml('<script>alert("xss")</script>'), '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
@@ -79,4 +85,66 @@ test('describeRemindersDbError explains ETIMEDOUT AggregateErrors without crashi
     describeRemindersDbError(new Error('Connection terminated due to connection timeout')),
     /Session Pooler/i
   );
+});
+
+test('getGmailSmtpConfig formats from address and strips spaces from app password', () => {
+  assert.equal(getGmailSmtpConfig({}), null);
+  assert.match(getMissingGmailConfigMessage({}), /GMAIL_USER and GMAIL_APP_PASSWORD/);
+  const cfg = getGmailSmtpConfig({
+    GMAIL_USER: ' sender@gmail.com ',
+    GMAIL_APP_PASSWORD: 'abcd efgh ijkl mnop',
+  });
+  assert.deepEqual(cfg, {
+    user: 'sender@gmail.com',
+    appPassword: 'abcdefghijklmnop',
+    from: 'Oya Apply <sender@gmail.com>',
+  });
+});
+
+test('isValidRecipientEmail blocks invalid addresses and CRLF injection', () => {
+  assert.equal(isValidRecipientEmail('ola@gmail.com'), true);
+  assert.equal(isValidRecipientEmail('not-an-email'), false);
+  assert.equal(isValidRecipientEmail('ola@gmail.com\r\nBcc: evil@example.com'), false);
+});
+
+test('describeGmailSmtpError flags rejected Gmail login clearly', () => {
+  const authErr = Object.assign(new Error('Invalid login: 535-5.7.8 Username and Password not accepted'), {
+    code: 'EAUTH',
+    responseCode: 535,
+  });
+  const described = describeGmailSmtpError(authErr);
+  assert.equal(described.isAuthError, true);
+  assert.equal(described.status, 502);
+  assert.match(described.message, /Gmail rejected the login/i);
+  assert.match(described.message, /App Password/i);
+});
+
+test('validateTestReminderAccess blocks non-admins and mismatched recipient emails', () => {
+  const nonAdmin = validateTestReminderAccess({
+    isAdmin: false,
+    userEmail: 'student@example.com',
+  });
+  assert.equal(nonAdmin.ok, false);
+  if (!nonAdmin.ok) assert.equal(nonAdmin.status, 403);
+
+  const wrongEmail = validateTestReminderAccess({
+    isAdmin: true,
+    userEmail: 'admin@example.com',
+    requestedToEmail: 'someoneelse@example.com',
+  });
+  assert.equal(wrongEmail.ok, false);
+  if (!wrongEmail.ok) assert.equal(wrongEmail.status, 403);
+
+  const allowed = validateTestReminderAccess({
+    isAdmin: true,
+    userEmail: 'admin@example.com',
+  });
+  assert.deepEqual(allowed, { ok: true, recipientEmail: 'admin@example.com' });
+
+  const allowedSameCase = validateTestReminderAccess({
+    isAdmin: true,
+    userEmail: 'admin@example.com',
+    requestedToEmail: 'ADMIN@example.com',
+  });
+  assert.deepEqual(allowedSameCase, { ok: true, recipientEmail: 'admin@example.com' });
 });

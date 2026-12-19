@@ -1,23 +1,60 @@
 @import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 :root {
-  --oya-bg: #fdfffc;
-  --oya-surface: #eef3f8;
-  --oya-text: #17253a;
-  --oya-muted: #4e5a6a;
-  --oya-border: #c9d3de;
+  --font-body: 'Figtree', system-ui, sans-serif;
+  --font-heading: 'Nunito', system-ui, sans-serif;
+
+  /* Brand colour tokens (light) */
+  --bg: #fdfffc;
+  --surface: #f3f5f1;
+  --card: #ffffff;
+  --text: #17253a;
+  --muted: #4e5a6a;
+  --inv: #fdfffc;
+  --border: #dfe3dc;
+  --borderStrong: #8a94a1;
+  --primary: #246eb9;
+  --primaryHover: #1d5c9c;
+  --link: #1d5c9c;
+  --phoneFrame: #17253a;
+  --ctaBg: #f5ee9e;
+  --dotOff: #c9cfc6;
+
+  /* Fixed brand accents */
+  --tomato: #f06543;
+  --jade: #4cb944;
+  --vanilla: #f5ee9e;
+  --navy: #17253a;
+
+  /* Legacy aliases pointing to the single canonical token set */
+  --oya-bg: var(--bg);
+  --oya-surface: var(--surface);
+  --oya-text: var(--text);
+  --oya-muted: var(--muted);
+  --oya-border: var(--border);
   --oya-applied-bg: #e2f4e0;
   --oya-applied-text: #2b6e26;
   color-scheme: light;
 }
 
-html.dark {
-  --oya-bg: #0e1621;
-  --oya-surface: #172334;
-  --oya-text: #f3f7fb;
-  --oya-muted: #b0becf;
-  --oya-border: #2c3e55;
+html.dark,
+[data-theme="dark"] {
+  --bg: #101823;
+  --surface: #1a2533;
+  --card: #223042;
+  --text: #e9eef4;
+  --muted: #a7b3c2;
+  --inv: #101823;
+  --border: #2e3b4d;
+  --borderStrong: #6b7a8d;
+  --primary: #246eb9;
+  --primaryHover: #1d5c9c;
+  --link: #7db4ee;
+  --phoneFrame: #2e3b4d;
+  --ctaBg: #f5ee9e;
+  --dotOff: #3a4759;
+
   --oya-applied-bg: #173620;
   --oya-applied-text: #9ae396;
   color-scheme: dark;
@@ -25,36 +62,290 @@ html.dark {
 
 @layer base {
   html {
-    font-family: 'Atkinson Hyperlegible', system-ui, -apple-system, sans-serif;
-    font-size: 16px;
-    background-color: var(--oya-bg);
-    color: var(--oya-text);
+    font-family: var(--font-body);
+    font-size: 17px;
+    background-color: var(--bg);
+    color: var(--text);
     -webkit-font-smoothing: antialiased;
   }
 
   body {
     margin: 0;
-    background-color: var(--oya-bg);
-    color: var(--oya-text);
-    font-size: 16px;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: 17px;
     line-height: 1.5;
   }
 
   h1, h2, h3, h4, .font-heading {
-    font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+    font-family: var(--font-heading);
     font-weight: 800;
+  }
+
+  button, input, select, textarea {
+    font-family: var(--font-body);
+  }
+
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
   }
 }
 
 .font-heading {
-  font-family: 'Nunito', system-ui, -apple-system, sans-serif;
+  font-family: var(--font-heading);
   font-weight: 800;
 }
 
 .font-body {
-  font-family: 'Atkinson Hyperlegible', system-ui, -apple-system, sans-serif;
+  font-family: var(--font-body);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* ==========================================================================
+   Shared Interactive Button Transitions & Focus
+   ========================================================================== */
+.oa-btn-primary {
+  background-color: var(--primary);
+  color: #ffffff;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.oa-btn-primary:hover:not(:disabled) {
+  background-color: var(--primaryHover);
+}
+
+.oa-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.oa-btn-outline {
+  border: 1.5px solid var(--borderStrong);
+  color: var(--text);
+  background-color: transparent;
+  transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.oa-btn-outline:hover:not(:disabled) {
+  background-color: var(--surface);
+  border-color: var(--text);
+}
+
+.oa-btn-outline:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.oa-btn-vanilla-outline {
+  border: 1.5px solid #17253a;
+  color: #17253a;
+  background-color: transparent;
+  transition: background-color 150ms ease, transform 120ms ease;
+}
+
+.oa-btn-vanilla-outline:hover:not(:disabled) {
+  background-color: rgba(23, 37, 58, 0.08);
+}
+
+.oa-btn-vanilla-outline:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.oa-btn-text {
+  color: var(--muted);
+  transition: color 150ms ease, transform 120ms ease;
+}
+
+.oa-btn-text:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.oa-btn-text:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Keep focus ring high-contrast on the fixed vanilla CTA panel in dark mode */
+.oa-vanilla-panel a:focus-visible,
+.oa-vanilla-panel button:focus-visible {
+  outline: 2px solid #17253a;
+  outline-offset: 2px;
+}
+
+/* ==========================================================================
+   Shared Motion Keyframes (reused by Landing Page and App UI)
+   ========================================================================== */
+@keyframes oa-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes oa-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes oa-grow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes oa-stamp {
+  0%, 20% {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  25% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+  28%, 88% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  93%, 100% {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+@keyframes oa-show {
+  0%, 42% {
+    opacity: 0;
+  }
+  47%, 88% {
+    opacity: 1;
+  }
+  93%, 100% {
+    opacity: 0;
+  }
+}
+
+@keyframes oa-hide {
+  0%, 42% {
+    opacity: 1;
+  }
+  47%, 88% {
+    opacity: 0;
+  }
+  93%, 100% {
+    opacity: 1;
+  }
+}
+
+.oa-swoosh-draw,
+.oa-swoosh-hero {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: oa-draw 400ms ease-out 200ms both;
+}
+
+.oa-swoosh-hero {
+  animation-delay: 250ms;
+}
+
+.oa-rise,
+.oa-tracker-row {
+  animation: oa-rise 300ms ease-out var(--oa-delay, 0ms) both;
+}
+
+.oa-grow {
+  transform-origin: left;
+  animation: oa-grow 400ms ease-out both;
+}
+
+/* ==========================================================================
+   Landing Page Wrapper (reuses :root / [data-theme="dark"] tokens)
+   ========================================================================== */
+.oa-landing {
+  /* Align ThemeToggle inside landing header with landing border token */
+  --oya-border: var(--borderStrong);
+
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: clamp(17px, 1.25vw, 18px);
+  line-height: 1.55;
+  width: 100%;
+  min-height: 100dvh;
+  overflow-x: hidden;
+}
+
+.oa-stamp-pill {
+  animation: oa-stamp 7s ease-out var(--oa-delay, 0ms) infinite both;
+}
+
+.oa-anim-hide {
+  animation: oa-hide 7s ease-out infinite both;
+}
+
+.oa-anim-show {
+  animation: oa-show 7s ease-out infinite both;
+}
+
+.oa-paused .oa-stamp-pill,
+.oa-paused .oa-anim-hide,
+.oa-paused .oa-anim-show {
+  animation-play-state: paused;
+}
+
+/* Optional JS-driven scroll reveal: resting state is always fully visible */
+.oa-reveal-pending {
+  opacity: 0;
+  transform: translateY(12px);
+}
+
+.oa-reveal-in {
+  animation: oa-rise 300ms ease-out both;
+}
+
+.oa-swoosh-scroll {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+}
+
+.oa-reveal-pending .oa-swoosh-scroll {
+  stroke-dashoffset: 1;
+}
+
+.oa-reveal-in .oa-swoosh-scroll {
+  animation: oa-draw 400ms ease-out 180ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .oa-reveal-pending {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .oa-swoosh-draw,
+  .oa-swoosh-hero,
+  .oa-swoosh-scroll,
+  .oa-reveal-pending .oa-swoosh-scroll {
+    stroke-dashoffset: 0 !important;
+  }
+}
+

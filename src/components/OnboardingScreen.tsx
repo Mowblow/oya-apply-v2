@@ -133,7 +133,7 @@ export function OnboardingScreen({
     <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] pb-12">
       <div className="w-full max-w-[430px] lg:max-w-xl mx-auto px-5 pt-6">
         <header className="flex items-center justify-between gap-4 mb-6">
-          <Logo size="md" />
+          <Logo size="auth" />
           <ThemeToggle effectiveTheme={effectiveTheme} onToggle={onToggleTheme} />
         </header>
 

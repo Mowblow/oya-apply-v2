@@ -85,8 +85,14 @@ async function startServer() {
       }
       const result = await handleSendTestReminder(
         user,
-        (req.body || {}) as { opportunityId?: string },
-        resolveRequestOrigin(req)
+        (req.body || {}) as {
+          opportunityId?: string;
+          toEmail?: string;
+          user?: SyncRequestBody['user'];
+          opportunity?: SyncRequestBody['opportunity'];
+        },
+        resolveRequestOrigin(req),
+        token ?? undefined
       );
       res.status(result.status).json(result.payload);
     } catch (err) {

@@ -24,6 +24,7 @@ import {
   toggleOpportunityApplied,
   updateOpportunityChecklist,
   updateOpportunityDetails,
+  updateOpportunityEligibilityOverrides,
   updateUserProfileDoc,
 } from './lib/firestoreStore';
 import {
@@ -33,7 +34,7 @@ import {
   syncRemindersApi,
 } from './lib/remindersClient';
 import { buildDemoSeedData } from './lib/demoData';
-import { computeReminderSchedule } from './lib/deadline';
+import { computeReminderSchedule, separateLegacyEligibilityAndDocs } from './lib/deadline';
 import {
   applyThemeToDocument,
   getSystemPrefersDark,
@@ -57,6 +58,7 @@ import { TrackerScreen, type FilterChip } from './components/TrackerScreen';
 import { VerifyEmailScreen } from './components/VerifyEmailScreen';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import type {
+  EligibilityOverrideValue,
   ExtractApiResponse,
   Opportunity,
   Reminder,
@@ -476,6 +478,9 @@ export default function App() {
     deadlineConfidence: Opportunity['deadlineConfidence'];
     opensAt: string | null;
     benefits: string;
+    eligibility: string[];
+    eligibilityOverrides: Record<string, EligibilityOverrideValue>;
+    skills: string[];
     requirements: string[];
     applicationUrl: string;
     sourceType: SourceType;
@@ -498,6 +503,9 @@ export default function App() {
                   deadlineConfidence: payload.deadlineConfidence,
                   opensAt: payload.opensAt,
                   benefits: payload.benefits,
+                  eligibility: payload.eligibility,
+                  eligibilityOverrides: payload.eligibilityOverrides,
+                  skills: payload.skills,
                   requirements: payload.requirements,
                   applicationUrl: payload.applicationUrl,
                 }
@@ -535,6 +543,9 @@ export default function App() {
         deadlineConfidence: payload.deadlineConfidence,
         opensAt: payload.opensAt,
         benefits: payload.benefits,
+        eligibility: payload.eligibility,
+        eligibilityOverrides: payload.eligibilityOverrides,
+        skills: payload.skills,
         requirements: payload.requirements,
         applicationUrl: payload.applicationUrl,
         sourceType: payload.sourceType,
@@ -581,10 +592,16 @@ export default function App() {
           deadlineConfidence: payload.deadlineConfidence,
           opensAt: payload.opensAt,
           benefits: payload.benefits,
+          eligibility: payload.eligibility,
+          skills: payload.skills,
           requirements: payload.requirements,
           applicationUrl: payload.applicationUrl,
         },
         reminders
+      );
+      await updateOpportunityEligibilityOverrides(
+        payload.existingId,
+        payload.eligibilityOverrides
       );
       const existingOpp = opportunities.find((o) => o.id === payload.existingId);
       const idToken = await getIdToken();
@@ -617,6 +634,9 @@ export default function App() {
       deadlineConfidence: payload.deadlineConfidence,
       opensAt: payload.opensAt,
       benefits: payload.benefits,
+      eligibility: payload.eligibility,
+      eligibilityOverrides: payload.eligibilityOverrides,
+      skills: payload.skills,
       requirements: payload.requirements,
       completedRequirements: [],
       applicationUrl: payload.applicationUrl,
@@ -683,7 +703,7 @@ export default function App() {
         id: opp.id,
         title: opp.title,
         benefits: opp.benefits,
-        requirements: opp.requirements,
+        requirements: separateLegacyEligibilityAndDocs(opp).requirements,
         completedRequirements: opp.completedRequirements || [],
         applicationUrl: opp.applicationUrl,
         deadlineAt: opp.deadlineAt,
@@ -743,6 +763,30 @@ export default function App() {
     });
   };
 
+  const handleSetEligibilityOverride = async (
+    opp: Opportunity,
+    ruleKey: string,
+    choice: EligibilityOverrideValue | null
+  ) => {
+    const nextOverrides: Record<string, EligibilityOverrideValue> = {
+      ...(opp.eligibilityOverrides || {}),
+    };
+    if (choice === null) {
+      delete nextOverrides[ruleKey];
+    } else {
+      nextOverrides[ruleKey] = choice;
+    }
+
+    setOpportunities((prev) =>
+      prev.map((o) =>
+        o.id === opp.id ? { ...o, eligibilityOverrides: nextOverrides } : o
+      )
+    );
+
+    if (isDemo && !user) return;
+    await updateOpportunityEligibilityOverrides(opp.id, nextOverrides);
+  };
+
   const handleSendTestReminder = async (
     opp: Opportunity
   ): Promise<{ ok: boolean; sentTo?: string; subject?: string; message?: string }> => {
@@ -760,7 +804,7 @@ export default function App() {
         id: opp.id,
         title: opp.title,
         benefits: opp.benefits,
-        requirements: opp.requirements,
+        requirements: separateLegacyEligibilityAndDocs(opp).requirements,
         completedRequirements: opp.completedRequirements || [],
         applicationUrl: opp.applicationUrl,
         deadlineAt: opp.deadlineAt,
@@ -896,6 +940,18 @@ export default function App() {
               });
             }
           }}
+          profile={profile}
+          opportunities={opportunities}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onNavigate={(nav) => {
+            if (nav === 'profile') {
+              openProfileFrom('tracker');
+            } else {
+              setTrackerTab(nav);
+              setScreen('tracker');
+            }
+          }}
         />
       )}
 
@@ -903,6 +959,22 @@ export default function App() {
         <ConfirmScreen
           initialDraft={confirmDraft}
           profile={profile}
+          opportunities={opportunities}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onNavigate={(nav) => {
+            if (nav === 'profile') {
+              openProfileFrom('confirm');
+            } else {
+              setConfirmDraft(null);
+              setTrackerTab(nav);
+              setScreen('tracker');
+            }
+          }}
+          onOpenAdd={() => {
+            setConfirmDraft(null);
+            setScreen('add');
+          }}
           onBack={() => {
             if (confirmDraft.mode === 'edit') {
               setScreen('detail');
@@ -923,7 +995,19 @@ export default function App() {
         <DetailScreen
           opportunity={selectedOpportunity}
           reminders={reminders}
+          opportunities={opportunities}
           profile={profile}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onNavigate={(nav) => {
+            if (nav === 'profile') {
+              openProfileFrom('tracker');
+            } else {
+              setTrackerTab(nav);
+              setScreen('tracker');
+            }
+          }}
+          onOpenAdd={() => setScreen('add')}
           onBack={() => setScreen('tracker')}
           onEdit={(opp) => {
             const tz = profile?.timezone || 'Africa/Lagos';
@@ -933,6 +1017,7 @@ export default function App() {
           onToggleApplied={handleToggleApplied}
           onDelete={handleDeleteOpportunity}
           onToggleRequirement={handleToggleRequirement}
+          onSetEligibilityOverride={handleSetEligibilityOverride}
           onSendTestReminder={handleSendTestReminder}
         />
       )}
@@ -963,10 +1048,30 @@ export default function App() {
       {screen === 'profile' && profile && (
         <ProfileScreen
           profile={profile}
+          opportunities={opportunities}
           isDemo={isDemo && !user}
           backLabel={profileReturnScreen === 'confirm' ? 'Back' : 'Tracker'}
           focusField={profileFocusField}
           themePreference={themePreference}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onNavigate={(nav) => {
+            if (nav === 'profile') {
+              setScreen('profile');
+            } else {
+              if (profileReturnScreen === 'confirm') {
+                setConfirmDraft(null);
+              }
+              setTrackerTab(nav);
+              setScreen('tracker');
+            }
+          }}
+          onOpenAdd={() => {
+            if (profileReturnScreen === 'confirm') {
+              setConfirmDraft(null);
+            }
+            setScreen('add');
+          }}
           onChangeThemePreference={handleChangeThemePreference}
           onBack={() => setScreen(profileReturnScreen)}
           onSaveProfile={handleSaveProfile}

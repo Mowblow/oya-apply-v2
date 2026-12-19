@@ -21,6 +21,7 @@
         "cgpa": { "type": "string", "maxLength": 20 },
         "cgpaScale": { "type": "string", "maxLength": 10 },
         "graduationYear": { "type": "string", "maxLength": 10 },
+        "is_admin": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -40,6 +41,9 @@
         "deadlineConfidence": { "type": "string", "enum": ["high", "low", "none"] },
         "opensAt": { "type": "string", "maxLength": 60 },
         "benefits": { "type": "string", "maxLength": 2000 },
+        "eligibility": { "type": "array" },
+        "eligibilityOverrides": { "type": "object" },
+        "skills": { "type": "array" },
         "requirements": { "type": "array" },
         "completedRequirements": { "type": "array" },
         "applicationUrl": { "type": "string", "maxLength": 1000 },

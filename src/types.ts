@@ -28,7 +28,10 @@ export interface UserProfile {
   cgpa?: string;
   cgpaScale?: '5.0' | '4.0' | string;
   graduationYear?: string;
+  is_admin?: boolean;
 }
+
+export type EligibilityOverrideValue = 'meets' | 'does_not_meet';
 
 export interface Opportunity {
   id: string;
@@ -41,7 +44,10 @@ export interface Opportunity {
   deadlineConfidence: DeadlineConfidence;
   opensAt: string | null;
   benefits: string;
-  requirements: string[];
+  eligibility?: string[]; // Who can apply (location/nationality, education level/year, field, experience, grades, age; max 6)
+  eligibilityOverrides?: Record<string, EligibilityOverrideValue>; // Keyed by safe rule hash
+  skills?: string[]; // Compact skills/tools list for jobs and internships
+  requirements: string[]; // What you need (documents, essays, forms, fees, interviews)
   completedRequirements?: string[];
   applicationUrl: string;
   sourceType: SourceType;
@@ -86,7 +92,9 @@ export interface ExtractionResult {
   opensOn: string | null;
   otherDates: OtherDateItem[];
   benefits: string[];
-  requirements: string[];
+  eligibility: string[]; // Who can apply (max 6)
+  skills?: string[]; // Wanted skills/tools for jobs and internships
+  requirements: string[]; // What you need (documents, essays, forms, fees, interviews)
   applicationUrl: string | null;
   missing: string[];
 }

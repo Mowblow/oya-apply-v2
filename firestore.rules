@@ -75,6 +75,7 @@ service cloud.firestore {
           'cgpa',
           'cgpaScale',
           'graduationYear',
+          'is_admin',
           'createdAt',
           'updatedAt'
         ])
@@ -96,13 +97,14 @@ service cloud.firestore {
         && optStr(data, 'cgpa', 20)
         && optStr(data, 'cgpaScale', 10)
         && optStr(data, 'graduationYear', 10)
+        && optBool(data, 'is_admin')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidOpportunity(data) {
       return data.keys().hasAll(['userId', 'title', 'category', 'organisation', 'deadlineSourceText', 'deadlineConfidence', 'benefits', 'requirements', 'applicationUrl', 'sourceType', 'rawInput', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'title', 'category', 'organisation', 'deadlineAt', 'deadlineSourceText', 'deadlineConfidence', 'opensAt', 'benefits', 'requirements', 'completedRequirements', 'applicationUrl', 'sourceType', 'rawInput', 'status', 'appliedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'category', 'organisation', 'deadlineAt', 'deadlineSourceText', 'deadlineConfidence', 'opensAt', 'benefits', 'eligibility', 'eligibilityOverrides', 'skills', 'requirements', 'completedRequirements', 'applicationUrl', 'sourceType', 'rawInput', 'status', 'appliedAt', 'createdAt', 'updatedAt'])
         && data.userId is string
         && isValidId(data.userId)
         && data.userId == request.auth.uid
@@ -114,6 +116,9 @@ service cloud.firestore {
         && data.deadlineConfidence in ['high', 'low', 'none']
         && optStrOrNull(data, 'opensAt', 60)
         && data.benefits is string && data.benefits.size() <= 2000
+        && (!('eligibility' in data) || isValidRequirements(data.eligibility))
+        && (!('eligibilityOverrides' in data) || (data.eligibilityOverrides is map && data.eligibilityOverrides.size() <= 25))
+        && (!('skills' in data) || isValidRequirements(data.skills))
         && isValidRequirements(data.requirements)
         && (!('completedRequirements' in data) || isValidRequirements(data.completedRequirements))
         && data.applicationUrl is string && data.applicationUrl.size() <= 1000
@@ -165,6 +170,7 @@ service cloud.firestore {
       allow create: if isVerifiedUser()
         && isValidId(uid)
         && isOwner(uid)
+        && !('is_admin' in incoming())
         && isValidUserProfile(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -223,6 +229,8 @@ service cloud.firestore {
             'deadlineConfidence',
             'opensAt',
             'benefits',
+            'eligibility',
+            'skills',
             'requirements',
             'applicationUrl',
             'updatedAt'
@@ -234,6 +242,10 @@ service cloud.firestore {
           ]) ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'completedRequirements',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'eligibilityOverrides',
             'updatedAt'
           ])
         );

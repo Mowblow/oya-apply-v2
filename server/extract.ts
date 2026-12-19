@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { DateTime } from 'luxon';
-import { buildDeadlineUtcIso, resolveValidTimezone } from '../src/lib/deadline.ts';
+import {
+  buildDeadlineUtcIso,
+  normalizeEligibilityAndSkills,
+  resolveValidTimezone,
+} from '../src/lib/deadline.ts';
 import { classifyExtractionError } from './extractErrors.ts';
 import type {
   ExtractApiResponse,
@@ -222,10 +226,23 @@ const extractionResponseSchema: Schema = {
       items: { type: Type.STRING },
       description: 'Concise list of benefits/awards (tuition, stipend, mentorship, salary).',
     },
+    eligibility: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'ONLY true eligibility rules (MAXIMUM 6 items): location/nationality, education level or year, field of study, years of experience, grades/CGPA, age (or gender if explicitly restricted). Merge related location rules into ONE item (e.g. "Location: LATAM, Africa or Eastern Europe"). NEVER put technical skills/tools, working-hours overlap, soft skills, documents, essays, forms, fees, or interviews here.',
+    },
+    skills: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'For jobs and internships ONLY: short list of wanted technical skills, languages, frameworks, APIs, databases, cloud, or tools (e.g. ["Python", "REST APIs", "PostgreSQL", "Rust"]). Return [] for scholarships, grants, fellowships, or if none are listed.',
+    },
     requirements: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: 'Concise list of eligibility requirements (nationality, level, CGPA, degree).',
+      description:
+        'ONLY things the applicant must prepare or submit ("What you need"): return ONE separate array item per document, essay, form, fee, or interview (e.g. ["CV", "Academic transcript", "Passport photo", "Recommendation letter (2)", "Essay: 500 words on leadership"]). NEVER combine multiple items into one comma-separated string. NEVER put eligibility rules or skills here. When an item has details (topic, word limit, format, fee amount), format it as "Item: short detail". Return [] if the post lists none.',
     },
     applicationUrl: {
       type: Type.STRING,
@@ -245,6 +262,8 @@ const extractionResponseSchema: Schema = {
     'deadline',
     'otherDates',
     'benefits',
+    'eligibility',
+    'skills',
     'requirements',
     'missing',
   ],
@@ -472,7 +491,13 @@ export async function handleExtractRequest(
     '3. Set deadline.confidence to "low" if: the deadline is an extension, the year is missing, the time of day is missing, or the date is relative (e.g. "this Friday", "next week"). Put a short, plain-English explanation in deadline.reason (for example: "The post gives a date but no time, so we used the end of the day.").',
     '4. If the opportunity is rolling or has no deadline stated, set deadline.date = null, deadline.time = null, and deadline.confidence = "none".',
     '5. If the input is NOT an opportunity (e.g. random chat, meme, receipt, news unrelated to applying), set isOpportunity = false.',
-    '6. Format title in natural Title Case (no ALL CAPS shouting, no markdown asterisks, no emojis). Keep benefits and requirements concise and faithful to the input.',
+    '6. Format title in natural Title Case (no ALL CAPS shouting, no markdown asterisks, no emojis). Keep benefits concise and faithful to the input.',
+    '7. STRICTLY separate eligibility[] ("Can you apply?"), skills[] ("Skills they want"), and requirements[] ("What you need"):',
+    '   - eligibility[] holds ONLY true eligibility rules (MAX 6 items): location/nationality, education level or year, field of study, years of experience, grades/CGPA, age (or gender if restricted). Merge related location rules into ONE item (e.g. "Location: LATAM, Africa or Eastern Europe"). Do NOT include working-hours/timezone overlap, soft skills, or tech skills/tools.',
+    '   - skills[] (ONLY for category "job" or "internship") holds concise names of wanted technical skills and tools (e.g. "Python", "APIs", "PostgreSQL", "Rust", "HubSpot", "AWS"). Set skills[] to [] for non-job categories.',
+    '   - requirements[] holds ONLY items the applicant must prepare or submit: documents (CV, transcript, ID, passport, admission letter, recommendation letters, photos), essays (include topic, word limit, and format if stated), forms, fees, interviews.',
+    '   - Put EACH document, essay, form, fee, or interview as its own separate array item (e.g. "CV", "Academic transcript", "Passport photo", "Recommendation letter (2)") — NEVER join multiple items with commas inside one string. When an item has extra details (e.g. essay topic, word limit, format), write "Item: short detail" (e.g. "Essay: 500 words on leadership").',
+    '   - NEVER put eligibility rules or skills inside requirements[]. If the post does not mention any documents, essays, forms, fees, or interviews to submit, set requirements[] to an empty array [].',
   ].join('\n');
 
   const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
@@ -577,6 +602,13 @@ export async function handleExtractRequest(
       }
     }
 
+    const separated = normalizeEligibilityAndSkills({
+      category: normalizedCategory,
+      eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
+      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
+      requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : [],
+    });
+
     const normalized: ExtractionResult = {
       isOpportunity: Boolean(parsed.isOpportunity),
       title: (parsed.title || 'Untitled opportunity').trim().slice(0, 200),
@@ -595,9 +627,9 @@ export async function handleExtractRequest(
       benefits: Array.isArray(parsed.benefits)
         ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10)
         : [],
-      requirements: Array.isArray(parsed.requirements)
-        ? parsed.requirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 20)
-        : [],
+      eligibility: separated.eligibility,
+      skills: separated.skills,
+      requirements: separated.requirements.slice(0, 20),
       applicationUrl:
         parsed.applicationUrl || (inputType === 'link' && body.url ? body.url.trim() : null),
       missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : [],

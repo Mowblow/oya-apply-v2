@@ -5,8 +5,16 @@ import {
   checkProfileEligibility,
   computeReminderSchedule,
   getCountdownDisplay,
+  getEligibilityRuleKey,
   groupOpportunities,
+  mergeLocationEligibilityRules,
+  normalizeEligibilityAndSkills,
+  parseChecklistItem,
+  splitCommaSeparatedChecklistItems,
+  splitEligibilityAndDocuments,
+  summarizeEligibility,
 } from './deadline.ts';
+import { determineTimerCadence } from './useLiveNow.ts';
 import type { Opportunity } from '../types.ts';
 
 test('buildDeadlineUtcIso defaults missing time to 23:59 and missing timezone to user timezone', () => {
@@ -90,28 +98,78 @@ test('computeReminderSchedule handles closing today, under 3d, 3-14d, 15-45d, an
   assert.equal(sixtyDays.upcoming.length, 5);
 });
 
-test('getCountdownDisplay shows hours on last day and marks <= 3 days urgent', () => {
+test('getCountdownDisplay formats >7d, <=7d, last 24h (orange), and Closed accurately', () => {
+  // Last 24 hours: HH:MM:SS left, orange
   const lastDay = getCountdownDisplay(
-    '2026-12-15T12:00:00.000Z',
+    '2026-12-15T18:42:08.000Z',
     'Africa/Lagos',
     '2026-12-15T05:00:00.000Z'
   );
   assert.equal(lastDay.kind, 'hours');
-  assert.equal(lastDay.value, '7');
-  assert.equal(lastDay.unit, 'hours left');
+  assert.equal(lastDay.value, '13:42:08');
+  assert.equal(lastDay.unit, 'left');
+  assert.equal(lastDay.liveText, '13:42:08 left');
   assert.equal(lastDay.isUrgent, true);
+  assert.equal(lastDay.isWithinThreeDays, true);
 
-  const sixDays = getCountdownDisplay(
-    '2026-12-21T22:59:00.000Z',
+  // 2d 14h 32m: <= 3 days -> isWithinThreeDays true, isUrgent false
+  const underWeek = getCountdownDisplay(
+    '2026-12-17T04:32:00.000Z',
     'Africa/Lagos',
     '2026-12-14T14:00:00.000Z'
   );
-  assert.equal(sixDays.kind, 'days');
-  assert.equal(sixDays.isUrgent, false);
+  assert.equal(underWeek.kind, 'soon');
+  assert.equal(underWeek.liveText, '2d 14h 32m');
+  assert.deepEqual(underWeek.parts, [
+    { num: '2', unit: 'd' },
+    { num: '14', unit: 'h' },
+    { num: '32', unit: 'm' },
+  ]);
+  assert.equal(underWeek.isUrgent, false);
+  assert.equal(underWeek.isWithinThreeDays, true);
+
+  // 5 days left: > 3 days -> neither urgent nor within 3 days
+  const fiveDays = getCountdownDisplay(
+    '2026-12-19T14:00:00.000Z',
+    'Africa/Lagos',
+    '2026-12-14T14:00:00.000Z'
+  );
+  assert.equal(fiveDays.kind, 'soon');
+  assert.equal(fiveDays.isWithinThreeDays, false);
+
+  // More than 7 days: "23 days left"
+  const overWeek = getCountdownDisplay(
+    '2027-01-06T14:00:00.000Z',
+    'Africa/Lagos',
+    '2026-12-14T14:00:00.000Z'
+  );
+  assert.equal(overWeek.kind, 'days');
+  assert.equal(overWeek.liveText, '23 days left');
+  assert.equal(overWeek.isUrgent, false);
+  assert.equal(overWeek.isWithinThreeDays, false);
+
+  // Past deadline: "Closed"
+  const closed = getCountdownDisplay(
+    '2026-12-13T14:00:00.000Z',
+    'Africa/Lagos',
+    '2026-12-14T14:00:00.000Z'
+  );
+  assert.equal(closed.kind, 'closed');
+  assert.equal(closed.liveText, 'Closed');
+  assert.equal(closed.isClosed, true);
+  assert.equal(closed.isWithinThreeDays, false);
 
   const missing = getCountdownDisplay(null, 'Africa/Lagos');
   assert.equal(missing.kind, 'none');
   assert.equal(missing.value, '?');
+  assert.equal(missing.liveText, 'No date');
+});
+
+test('determineTimerCadence uses 1s only when a deadline is within last 24h', () => {
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  assert.equal(determineTimerCadence(['2026-12-15T20:00:00.000Z'], now), 'second');
+  assert.equal(determineTimerCadence(['2026-12-18T12:00:00.000Z'], now), 'minute');
+  assert.equal(determineTimerCadence(['2026-12-14T12:00:00.000Z', null], now), 'minute');
 });
 
 test('groupOpportunities separates This week, Later, and Closed sorted by deadline', () => {
@@ -146,9 +204,9 @@ test('groupOpportunities separates This week, Later, and Closed sorted by deadli
   assert.deepEqual(grouped.closed.map((o) => o.id), ['4']);
 });
 
-test('checkProfileEligibility identifies matches and missing profile fields', () => {
+test('checkProfileEligibility returns meets, does_not_meet, and unsure plus overall summary', () => {
   const checks = checkProfileEligibility(
-    ['Nigerian undergraduate', '200 to 400 level', 'Minimum CGPA of 3.5'],
+    ['Nigerian undergraduate', '200 to 400 level', 'Minimum CGPA of 3.5', 'Computer Science student', 'Under 25 years old'],
     {
       userId: 'u1',
       fullName: 'Ola',
@@ -158,10 +216,204 @@ test('checkProfileEligibility identifies matches and missing profile fields', ()
       nationality: 'Nigerian',
       educationLevel: 'Undergraduate',
       level: '400 level',
+      course: 'Computer Science',
     }
   );
-  assert.equal(checks[0].status, 'match');
-  assert.equal(checks[1].status, 'match');
-  assert.equal(checks[2].status, 'unknown');
+  assert.equal(checks[0].status, 'meets');
+  assert.equal(checks[1].status, 'meets');
+  assert.equal(checks[2].status, 'unsure');
   assert.equal(checks[2].missingProfileField, 'cgpa');
+  assert.equal(checks[3].status, 'meets');
+  assert.equal(checks[4].status, 'unsure');
+  assert.equal(summarizeEligibility(checks).overall, 'unsure');
+
+  const failing = checkProfileEligibility(
+    ['Minimum CGPA of 4.5'],
+    {
+      userId: 'u1',
+      fullName: 'Ola',
+      email: 'ola@example.com',
+      timezone: 'Africa/Lagos',
+      remindersEnabled: true,
+      cgpa: '3.8',
+      cgpaScale: '5.0',
+    }
+  );
+  assert.equal(failing[0].status, 'does_not_meet');
+  assert.equal(summarizeEligibility(failing).overall, 'does_not_meet');
+
+  const passing = checkProfileEligibility(
+    ['Nigerian undergraduate', 'Minimum CGPA of 3.5'],
+    {
+      userId: 'u1',
+      fullName: 'Ola',
+      email: 'ola@example.com',
+      timezone: 'Africa/Lagos',
+      remindersEnabled: true,
+      nationality: 'Nigerian',
+      educationLevel: 'Undergraduate',
+      cgpa: '4.1',
+      cgpaScale: '5.0',
+    }
+  );
+  assert.equal(summarizeEligibility(passing).overall, 'meets');
+});
+
+test('splitEligibilityAndDocuments keeps eligibility rules out of What you need', () => {
+  const legacy = splitEligibilityAndDocuments(undefined, [
+    'Nigerian undergraduate',
+    'Minimum CGPA of 3.5',
+    'Academic transcript',
+    'Personal statement (500 words, PDF)',
+    'Two recommendation letters',
+    'Under 25 years old',
+  ]);
+  assert.deepEqual(legacy.eligibility, [
+    'Nigerian undergraduate',
+    'Minimum CGPA of 3.5',
+    'Under 25 years old',
+  ]);
+  assert.deepEqual(legacy.requirements, [
+    'Academic transcript',
+    'Personal statement (500 words, PDF)',
+    'Two recommendation letters',
+  ]);
+
+  const noDocs = splitEligibilityAndDocuments(
+    ['Nigerian graduate', 'Minimum Second Class Upper (2:1)'],
+    ['Must be under 30 years old']
+  );
+  assert.deepEqual(noDocs.requirements, []);
+  assert.equal(noDocs.eligibility.length, 3);
+});
+
+test('splitCommaSeparatedChecklistItems splits legacy lists safely and preserves details', () => {
+  assert.deepEqual(
+    splitCommaSeparatedChecklistItems([
+      'CV, Academic transcript, Passport photo, and Recommendation letter (2)',
+    ]),
+    ['CV', 'Academic transcript', 'Passport photo', 'Recommendation letter (2)']
+  );
+
+  assert.deepEqual(
+    splitCommaSeparatedChecklistItems([
+      'Required documents: CV, Personal statement (500 words, PDF), Academic transcript',
+    ]),
+    ['CV', 'Personal statement (500 words, PDF)', 'Academic transcript']
+  );
+
+  assert.deepEqual(
+    splitCommaSeparatedChecklistItems([
+      'Essay: 500 words on leadership, impact, and goals',
+    ]),
+    ['Essay: 500 words on leadership, impact, and goals']
+  );
+});
+
+test('parseChecklistItem separates item title and muted detail while keeping counts in title', () => {
+  assert.deepEqual(parseChecklistItem('Essay: 500 words on leadership'), {
+    label: 'Essay',
+    detail: '500 words on leadership',
+  });
+  assert.deepEqual(parseChecklistItem('Personal statement (500 words, PDF)'), {
+    label: 'Personal statement',
+    detail: '500 words, PDF',
+  });
+  assert.deepEqual(parseChecklistItem('Recommendation letter (2)'), {
+    label: 'Recommendation letter (2)',
+    detail: null,
+  });
+  assert.deepEqual(parseChecklistItem('CV'), {
+    label: 'CV',
+    detail: null,
+  });
+});
+
+test('mergeLocationEligibilityRules merges related regions into one rule', () => {
+  assert.deepEqual(
+    mergeLocationEligibilityRules([
+      'Based in LATAM',
+      'Africa',
+      'Eastern Europe',
+      '3+ years of experience',
+    ]),
+    ['Location: LATAM, Africa or Eastern Europe', '3+ years of experience']
+  );
+});
+
+test('normalizeEligibilityAndSkills cleans noisy Full-Stack Developer job post and caps at 6 rules', () => {
+  const result = normalizeEligibilityAndSkills({
+    category: 'job',
+    eligibility: [
+      'Based in LATAM',
+      'Africa',
+      'Eastern Europe',
+      '3+ years of full-stack experience',
+      'Experience with Python, REST APIs, PostgreSQL, and Rust',
+      'Familiarity with HubSpot CRM and AWS cloud',
+      'Must overlap with US business hours',
+      'Strong communication skills',
+      'Computer Science degree',
+      'Minimum CGPA of 3.0',
+      'Under 35 years old',
+      'Master’s degree',
+      'Extra rule beyond six',
+    ],
+    requirements: ['CV', 'GitHub portfolio'],
+  });
+
+  assert.equal(result.eligibility.length, 6);
+  assert.equal(result.eligibility[0], 'Location: LATAM, Africa or Eastern Europe');
+  assert.ok(result.eligibility.includes('3+ years of full-stack experience'));
+  assert.ok(!result.eligibility.some((e) => /business hours/i.test(e)));
+  assert.ok(!result.eligibility.some((e) => /python|rust|hubspot/i.test(e)));
+  assert.ok(result.skills.includes('Python'));
+  assert.ok(result.skills.includes('Rust'));
+  assert.ok(result.skills.includes('PostgreSQL'));
+  assert.deepEqual(result.requirements, ['CV', 'GitHub portfolio']);
+});
+
+test('checkProfileEligibility ignores business hours for course check, omits generic noise, and applies user overrides', () => {
+  const profile = {
+    userId: 'u1',
+    fullName: 'Ola',
+    email: 'ola@example.com',
+    timezone: 'Africa/Lagos',
+    remindersEnabled: true,
+    nationality: 'Nigerian',
+    countryOfResidence: 'Nigeria',
+    course: 'Business Administration',
+  };
+
+  const hoursCheck = checkProfileEligibility(
+    ['Must overlap with US business hours', 'Custom obscure criterion'],
+    profile
+  );
+  assert.equal(hoursCheck[0].status, 'unsure');
+  assert.equal(hoursCheck[0].note, '');
+  assert.equal(hoursCheck[1].note, '');
+
+  const rule = '3+ years of experience';
+  const ruleKey = getEligibilityRuleKey(rule);
+  const auto = checkProfileEligibility([rule, 'Location: LATAM, Africa or Eastern Europe'], profile);
+  assert.equal(auto[0].status, 'unsure');
+  assert.equal(auto[1].status, 'meets');
+  assert.equal(summarizeEligibility(auto).overall, 'unsure');
+
+  const overriddenMet = checkProfileEligibility(
+    [rule, 'Location: LATAM, Africa or Eastern Europe'],
+    profile,
+    { [ruleKey]: 'meets' }
+  );
+  assert.equal(overriddenMet[0].status, 'meets');
+  assert.equal(overriddenMet[0].overridden, true);
+  assert.equal(summarizeEligibility(overriddenMet).overall, 'meets');
+
+  const overriddenNo = checkProfileEligibility(
+    [rule, 'Location: LATAM, Africa or Eastern Europe'],
+    profile,
+    { [ruleKey]: 'does_not_meet' }
+  );
+  assert.equal(overriddenNo[0].status, 'does_not_meet');
+  assert.equal(summarizeEligibility(overriddenNo).overall, 'does_not_meet');
 });
