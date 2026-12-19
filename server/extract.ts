@@ -8,6 +8,14 @@ import {
   resolveValidTimezone,
 } from '../src/lib/deadline.ts';
 import { classifyExtractionError } from './extractErrors.ts';
+import {
+  executeExtractionWithFallback,
+  formatExtractionLogModel,
+  GEMINI_MODEL,
+  getGroqModelForInput,
+  resolveAiProvider,
+  type AiProvider,
+} from './extractValidation.ts';
 import type {
   ExtractApiResponse,
   ExtractionResult,
@@ -15,7 +23,31 @@ import type {
   SourceType,
 } from '../src/types.ts';
 
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+
+const GROQ_SCHEMA_GUIDE = `Return ONLY a JSON object matching this exact schema (no markdown fences, no extra text):
+{
+  "isOpportunity": boolean,
+  "title": string,
+  "category": "scholarship" | "internship" | "job" | "grant" | "fellowship" | "other",
+  "organisation": string | null,
+  "deadline": {
+    "date": string | null,       // YYYY-MM-DD or null if rolling/none/unknown
+    "time": string | null,       // 24h HH:mm ONLY if explicitly given, otherwise null
+    "timezone": string | null,   // IANA timezone ONLY if explicitly stated, otherwise null
+    "sourceText": string | null, // Exact phrase from input where deadline came from
+    "confidence": "high" | "low" | "none",
+    "reason": string | null
+  },
+  "opensOn": string | null,
+  "otherDates": [{ "label": string, "date": string }],
+  "benefits": string[],
+  "eligibility": string[],       // MAX 6 true eligibility rules only
+  "skills": string[],            // Wanted skills/tools for job/internship ONLY; [] otherwise
+  "requirements": string[],      // One separate item per doc/essay/form/fee/interview
+  "applicationUrl": string | null,
+  "missing": string[]
+}`;
 
 let cachedAi: GoogleGenAI | null = null;
 function getAiClient(): GoogleGenAI {
@@ -457,7 +489,45 @@ export async function handleExtractRequest(
     }
   }
 
-  if (!process.env.GEMINI_API_KEY) {
+  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
+  const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const groqModel = getGroqModelForInput(inputType);
+  const initialProvider: AiProvider =
+    preferredProvider === 'groq' && !groqApiKey && geminiApiKey ? 'gemini' : preferredProvider;
+  const initialModel = initialProvider === 'groq' ? groqModel : GEMINI_MODEL;
+  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
+
+  if (!groqApiKey && !geminiApiKey) {
+    const errMsg =
+      preferredProvider === 'groq'
+        ? 'GROQ_API_KEY is not configured on the server (and no GEMINI_API_KEY fallback is set).'
+        : 'GEMINI_API_KEY is not configured on the server.';
+    let loggedByServer = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: initialLogModel,
+        rawResponse: '',
+        error: errMsg,
+      });
+    }
+    return {
+      status: 500,
+      payload: {
+        ok: false,
+        message: 'Reading service API key is not configured on the server.',
+        error: errMsg,
+        provider: initialProvider,
+        model: initialLogModel,
+        loggedByServer,
+      },
+    };
+  }
+
+  if (preferredProvider === 'gemini' && !geminiApiKey) {
     const errMsg = 'GEMINI_API_KEY is not configured on the server.';
     let loggedByServer = false;
     if (bearerToken && verifiedUid) {
@@ -465,7 +535,7 @@ export async function handleExtractRequest(
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
+        model: formatExtractionLogModel('gemini', GEMINI_MODEL),
         rawResponse: '',
         error: errMsg,
       });
@@ -476,7 +546,8 @@ export async function handleExtractRequest(
         ok: false,
         message: 'Gemini API key is not configured on the server.',
         error: errMsg,
-        model: GEMINI_MODEL,
+        provider: 'gemini',
+        model: formatExtractionLogModel('gemini', GEMINI_MODEL),
         loggedByServer,
       },
     };
@@ -519,7 +590,7 @@ export async function handleExtractRequest(
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
+        model: initialLogModel,
         rawResponse: '',
         error: errMsg,
       });
@@ -530,7 +601,8 @@ export async function handleExtractRequest(
         ok: false,
         message: 'Could not read the image. Try selecting a PNG, JPG, or WebP screenshot again.',
         error: errMsg,
-        model: GEMINI_MODEL,
+        provider: initialProvider,
+        model: initialLogModel,
         loggedByServer,
       },
     };
@@ -541,99 +613,110 @@ export async function handleExtractRequest(
       : 'Extract the opportunity details from the attached screenshot(s).',
   });
 
-  let rawResponse = '';
-  let extractionError: string | null = null;
+  const callGroq = async (model: string, correctionHint?: string): Promise<string> => {
+    const userPrompt = textContent
+      ? `Extract the opportunity details from this input:\n\n${textContent}`
+      : 'Extract the opportunity details from the attached screenshot(s).';
 
-  try {
+    const userContent =
+      inputType === 'screenshot'
+        ? [
+            { type: 'text', text: userPrompt },
+            ...images
+              .filter((img) => img?.data && img?.mimeType)
+              .map((img) => ({
+                type: 'image_url',
+                image_url: {
+                  url: `data:${img.mimeType};base64,${img.data}`,
+                },
+              })),
+          ]
+        : userPrompt;
+
+    const messages: Array<{ role: string; content: unknown }> = [
+      { role: 'system', content: `${systemInstruction}\n\n${GROQ_SCHEMA_GUIDE}` },
+      { role: 'user', content: userContent },
+    ];
+    if (correctionHint) {
+      messages.push({ role: 'user', content: correctionHint });
+    }
+
+    const requestBody: Record<string, unknown> = {
+      model,
+      temperature: 0,
+      response_format: { type: 'json_object' },
+      messages,
+    };
+    if (inputType === 'screenshot' && model.startsWith('qwen/')) {
+      requestBody.reasoning_effort = 'none';
+    }
+
+    const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${groqApiKey}`,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      choices?: Array<{ message?: { content?: string | null } }>;
+      error?: { message?: string };
+    } | null;
+
+    if (!res.ok) {
+      const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
+      const err = new Error(msg) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+
+    return String(data?.choices?.[0]?.message?.content ?? '').trim();
+  };
+
+  const callGemini = async (model: string, correctionHint?: string): Promise<string> => {
     const ai = getAiClient();
+    const requestParts = correctionHint ? [...parts, { text: correctionHint }] : parts;
     const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: { parts },
+      model,
+      contents: { parts: requestParts },
       config: {
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: extractionResponseSchema,
       },
     });
+    return (response.text ?? '').trim();
+  };
 
-    rawResponse = (response.text ?? '').trim();
-    const parsed = JSON.parse(rawResponse) as ExtractionResult;
+  const result = await executeExtractionWithFallback({
+    preferredProvider,
+    hasGroqKey: Boolean(groqApiKey),
+    hasGeminiKey: Boolean(geminiApiKey),
+    groqModel,
+    geminiModel: GEMINI_MODEL,
+    callProvider: (provider, model, correctionHint) =>
+      provider === 'groq'
+        ? callGroq(model, correctionHint)
+        : callGemini(model, correctionHint),
+  });
 
-    const validCategories: OpportunityCategory[] = [
-      'scholarship',
-      'internship',
-      'job',
-      'grant',
-      'fellowship',
-      'other',
-    ];
-    const normalizedCategory: OpportunityCategory = validCategories.includes(parsed.category)
-      ? parsed.category
-      : 'other';
+  const logModel = formatExtractionLogModel(result.provider, result.model);
 
-    const dl = parsed.deadline || {
-      date: null,
-      time: null,
-      timezone: null,
-      sourceText: null,
-      confidence: 'none',
-      reason: null,
-    };
-
-    const built = buildDeadlineUtcIso({
-      date: dl.date,
-      time: dl.time,
-      timezone: dl.timezone,
-      userTimezone,
-    });
-
-    // Enforce confidence rules server-side as a strict safeguard
-    let finalConfidence = dl.confidence || 'none';
-    let finalReason = dl.reason || null;
-    if (!built.deadlineAtIso) {
-      finalConfidence = 'none';
-      if (!finalReason) {
-        finalReason = 'No closing date was found in the post.';
-      }
-    } else if (built.defaultedTime && finalConfidence === 'high') {
-      finalConfidence = 'low';
-      if (!finalReason) {
-        finalReason = 'The post gives a date but no time, so we used the end of the day.';
-      }
-    }
-
-    const separated = normalizeEligibilityAndSkills({
-      category: normalizedCategory,
-      eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
-      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
-      requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : [],
-    });
-
-    const normalized: ExtractionResult = {
-      isOpportunity: Boolean(parsed.isOpportunity),
-      title: (parsed.title || 'Untitled opportunity').trim().slice(0, 200),
-      category: normalizedCategory,
-      organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
-      deadline: {
-        date: dl.date || null,
-        time: dl.time || null,
-        timezone: dl.timezone || null,
-        sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
-        confidence: finalConfidence,
-        reason: finalReason,
-      },
-      opensOn: parsed.opensOn || null,
-      otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
-      benefits: Array.isArray(parsed.benefits)
-        ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10)
-        : [],
-      eligibility: separated.eligibility,
-      skills: separated.skills,
-      requirements: separated.requirements.slice(0, 20),
-      applicationUrl:
-        parsed.applicationUrl || (inputType === 'link' && body.url ? body.url.trim() : null),
-      missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : [],
-    };
+  if (!result.ok) {
+    const classified =
+      result.kind === 'schema'
+        ? {
+            status: 502,
+            userMessage:
+              "We couldn't read the opportunity details in the expected format after retrying. Please try again or paste the text directly.",
+            logError: `Schema validation failed: ${result.schemaError || 'invalid output'}`.slice(
+              0,
+              1900
+            ),
+          }
+        : classifyExtractionError(result.error);
 
     let loggedByServer = false;
     if (bearerToken && verifiedUid) {
@@ -641,37 +724,9 @@ export async function handleExtractRequest(
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
-        rawResponse,
-        error: null,
-      });
-    }
-
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        extraction: normalized,
-        deadlineAtIso: built.deadlineAtIso,
-        resolvedTimezone: built.resolvedTimezone,
-        defaultedTime: built.defaultedTime,
-        model: GEMINI_MODEL,
-        rawResponse: rawResponse.slice(0, 19000),
-        loggedByServer,
-      },
-    };
-  } catch (err) {
-    const classified = classifyExtractionError(err);
-    extractionError = classified.logError;
-    let loggedByServer = false;
-    if (bearerToken && verifiedUid) {
-      loggedByServer = await writeExtractionLogViaRest({
-        idToken: bearerToken,
-        userId: verifiedUid,
-        inputType,
-        model: GEMINI_MODEL,
-        rawResponse,
-        error: extractionError,
+        model: logModel,
+        rawResponse: result.rawResponse,
+        error: classified.logError,
       });
     }
     return {
@@ -679,11 +734,110 @@ export async function handleExtractRequest(
       payload: {
         ok: false,
         message: classified.userMessage,
-        error: extractionError,
-        model: GEMINI_MODEL,
-        rawResponse: rawResponse.slice(0, 19000),
+        error: classified.logError,
+        provider: result.provider,
+        model: logModel,
+        rawResponse: result.rawResponse.slice(0, 19000),
         loggedByServer,
       },
     };
   }
+
+  const parsed = result.value;
+  const rawResponse = result.rawResponse;
+
+  const validCategories: OpportunityCategory[] = [
+    'scholarship',
+    'internship',
+    'job',
+    'grant',
+    'fellowship',
+    'other',
+  ];
+  const normalizedCategory: OpportunityCategory = validCategories.includes(parsed.category)
+    ? parsed.category
+    : 'other';
+
+  const dl = parsed.deadline;
+  const built = buildDeadlineUtcIso({
+    date: dl.date,
+    time: dl.time,
+    timezone: dl.timezone,
+    userTimezone,
+  });
+
+  // Enforce confidence rules server-side as a strict safeguard
+  let finalConfidence = dl.confidence || 'none';
+  let finalReason = dl.reason || null;
+  if (!built.deadlineAtIso) {
+    finalConfidence = 'none';
+    if (!finalReason) {
+      finalReason = 'No closing date was found in the post.';
+    }
+  } else if (built.defaultedTime && finalConfidence === 'high') {
+    finalConfidence = 'low';
+    if (!finalReason) {
+      finalReason = 'The post gives a date but no time, so we used the end of the day.';
+    }
+  }
+
+  const separated = normalizeEligibilityAndSkills({
+    category: normalizedCategory,
+    eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
+    skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
+    requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : [],
+  });
+
+  const normalized: ExtractionResult = {
+    isOpportunity: Boolean(parsed.isOpportunity),
+    title: (parsed.title || 'Untitled opportunity').trim().slice(0, 200),
+    category: normalizedCategory,
+    organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
+    deadline: {
+      date: dl.date || null,
+      time: dl.time || null,
+      timezone: dl.timezone || null,
+      sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
+      confidence: finalConfidence,
+      reason: finalReason,
+    },
+    opensOn: parsed.opensOn || null,
+    otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
+    benefits: Array.isArray(parsed.benefits)
+      ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10)
+      : [],
+    eligibility: separated.eligibility,
+    skills: separated.skills,
+    requirements: separated.requirements.slice(0, 20),
+    applicationUrl:
+      parsed.applicationUrl || (inputType === 'link' && body.url ? body.url.trim() : null),
+    missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : [],
+  };
+
+  let loggedByServer = false;
+  if (bearerToken && verifiedUid) {
+    loggedByServer = await writeExtractionLogViaRest({
+      idToken: bearerToken,
+      userId: verifiedUid,
+      inputType,
+      model: logModel,
+      rawResponse,
+      error: null,
+    });
+  }
+
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      extraction: normalized,
+      deadlineAtIso: built.deadlineAtIso,
+      resolvedTimezone: built.resolvedTimezone,
+      defaultedTime: built.defaultedTime,
+      provider: result.provider,
+      model: logModel,
+      rawResponse: rawResponse.slice(0, 19000),
+      loggedByServer,
+    },
+  };
 }

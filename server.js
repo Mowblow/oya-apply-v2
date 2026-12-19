@@ -603,8 +603,273 @@ function classifyExtractionError(err) {
   };
 }
 
-// server/extract.ts
+// server/extractValidation.ts
+var GROQ_TEXT_MODEL = "llama-3.3-70b-versatile";
+var GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 var GEMINI_MODEL = "gemini-4-hydrogen";
+var VALID_CATEGORIES = [
+  "scholarship",
+  "internship",
+  "job",
+  "grant",
+  "fellowship",
+  "other"
+];
+var VALID_CONFIDENCES = ["high", "low", "none"];
+function resolveAiProvider(raw) {
+  const normalized = (raw || "").trim().toLowerCase();
+  if (normalized === "gemini") return "gemini";
+  return "groq";
+}
+function getGroqModelForInput(inputType) {
+  return inputType === "screenshot" ? GROQ_VISION_MODEL : GROQ_TEXT_MODEL;
+}
+function formatExtractionLogModel(provider, model) {
+  return `${provider}:${model}`.slice(0, 100);
+}
+function stripJsonCodeFence(raw) {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : trimmed;
+}
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+function isNullableString(value) {
+  return value === void 0 || value === null || typeof value === "string";
+}
+function isValidOtherDates(value) {
+  return Array.isArray(value) && value.every(
+    (item) => typeof item === "object" && item !== null && typeof item.label === "string" && typeof item.date === "string"
+  );
+}
+function parseAndValidateExtractionJson(rawText) {
+  if (!rawText || !rawText.trim()) {
+    return { ok: false, error: "Model returned an empty response." };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stripJsonCodeFence(rawText));
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Response is not valid JSON: ${err instanceof Error ? err.message : "parse error"}`
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, error: "Response must be a JSON object." };
+  }
+  const obj = parsed;
+  if (typeof obj.isOpportunity !== "boolean") {
+    return { ok: false, error: 'Field "isOpportunity" must be a boolean.' };
+  }
+  if (typeof obj.title !== "string") {
+    return { ok: false, error: 'Field "title" must be a string.' };
+  }
+  if (typeof obj.category !== "string" || !VALID_CATEGORIES.includes(obj.category)) {
+    return {
+      ok: false,
+      error: `Field "category" must be one of: ${VALID_CATEGORIES.join(", ")}.`
+    };
+  }
+  if (!isNullableString(obj.organisation)) {
+    return { ok: false, error: 'Field "organisation" must be a string or null.' };
+  }
+  if (typeof obj.deadline !== "object" || obj.deadline === null || Array.isArray(obj.deadline)) {
+    return { ok: false, error: 'Field "deadline" must be an object.' };
+  }
+  const dl = obj.deadline;
+  if (typeof dl.confidence !== "string" || !VALID_CONFIDENCES.includes(dl.confidence)) {
+    return {
+      ok: false,
+      error: `Field "deadline.confidence" must be one of: ${VALID_CONFIDENCES.join(", ")}.`
+    };
+  }
+  if (!isNullableString(dl.date)) {
+    return { ok: false, error: 'Field "deadline.date" must be a string or null.' };
+  }
+  if (typeof dl.date === "string" && dl.date.trim() !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(dl.date.trim())) {
+    return { ok: false, error: 'Field "deadline.date" must use YYYY-MM-DD format or be null.' };
+  }
+  if (!isNullableString(dl.time)) {
+    return { ok: false, error: 'Field "deadline.time" must be a string or null.' };
+  }
+  if (typeof dl.time === "string" && dl.time.trim() !== "" && !/^\d{1,2}:\d{2}$/.test(dl.time.trim())) {
+    return { ok: false, error: 'Field "deadline.time" must use HH:mm format or be null.' };
+  }
+  if (!isNullableString(dl.timezone)) {
+    return { ok: false, error: 'Field "deadline.timezone" must be a string or null.' };
+  }
+  if (!isNullableString(dl.sourceText)) {
+    return { ok: false, error: 'Field "deadline.sourceText" must be a string or null.' };
+  }
+  if (!isNullableString(dl.reason)) {
+    return { ok: false, error: 'Field "deadline.reason" must be a string or null.' };
+  }
+  if (!isNullableString(obj.opensOn)) {
+    return { ok: false, error: 'Field "opensOn" must be a string or null.' };
+  }
+  if (!isValidOtherDates(obj.otherDates)) {
+    return { ok: false, error: 'Field "otherDates" must be an array of { label, date } strings.' };
+  }
+  if (!isStringArray(obj.benefits)) {
+    return { ok: false, error: 'Field "benefits" must be an array of strings.' };
+  }
+  if (!isStringArray(obj.eligibility)) {
+    return { ok: false, error: 'Field "eligibility" must be an array of strings.' };
+  }
+  if (obj.skills !== void 0 && !isStringArray(obj.skills)) {
+    return { ok: false, error: 'Field "skills" must be an array of strings.' };
+  }
+  if (!isStringArray(obj.requirements)) {
+    return { ok: false, error: 'Field "requirements" must be an array of strings.' };
+  }
+  if (!isNullableString(obj.applicationUrl)) {
+    return { ok: false, error: 'Field "applicationUrl" must be a string or null.' };
+  }
+  if (!isStringArray(obj.missing)) {
+    return { ok: false, error: 'Field "missing" must be an array of strings.' };
+  }
+  return {
+    ok: true,
+    value: {
+      isOpportunity: obj.isOpportunity,
+      title: obj.title,
+      category: obj.category,
+      organisation: obj.organisation ?? null,
+      deadline: {
+        date: typeof dl.date === "string" && dl.date.trim() ? dl.date.trim() : null,
+        time: typeof dl.time === "string" && dl.time.trim() ? dl.time.trim() : null,
+        timezone: typeof dl.timezone === "string" && dl.timezone.trim() ? dl.timezone.trim() : null,
+        sourceText: typeof dl.sourceText === "string" && dl.sourceText.trim() ? dl.sourceText.trim() : null,
+        confidence: dl.confidence,
+        reason: typeof dl.reason === "string" && dl.reason.trim() ? dl.reason.trim() : null
+      },
+      opensOn: typeof obj.opensOn === "string" && obj.opensOn.trim() ? obj.opensOn.trim() : null,
+      otherDates: obj.otherDates,
+      benefits: obj.benefits,
+      eligibility: obj.eligibility,
+      skills: obj.skills ?? [],
+      requirements: obj.requirements,
+      applicationUrl: typeof obj.applicationUrl === "string" && obj.applicationUrl.trim() ? obj.applicationUrl.trim() : null,
+      missing: obj.missing
+    }
+  };
+}
+async function executeExtractionWithFallback(params) {
+  const { preferredProvider, hasGroqKey, hasGeminiKey, groqModel, geminiModel, callProvider } = params;
+  let attempts = 0;
+  const attemptProvider = async (provider, model, fallbackUsed) => {
+    let lastRaw = "";
+    let correctionHint;
+    for (let i = 0; i < 2; i += 1) {
+      attempts += 1;
+      try {
+        lastRaw = (await callProvider(provider, model, correctionHint)).trim();
+      } catch (err) {
+        return {
+          ok: false,
+          kind: "provider_error",
+          provider,
+          model,
+          rawResponse: lastRaw,
+          error: err
+        };
+      }
+      const validated = parseAndValidateExtractionJson(lastRaw);
+      if (validated.ok) {
+        return {
+          ok: true,
+          provider,
+          model,
+          rawResponse: lastRaw,
+          value: validated.value,
+          attempts,
+          fallbackUsed
+        };
+      }
+      if (i === 0) {
+        correctionHint = `Your previous response did not match the required JSON schema (${validated.error}). Return ONLY a valid JSON object matching the exact schema.`;
+      } else {
+        return {
+          ok: false,
+          kind: "schema",
+          provider,
+          model,
+          rawResponse: lastRaw,
+          error: new Error(`Invalid extraction JSON schema: ${validated.error}`),
+          schemaError: validated.error
+        };
+      }
+    }
+    return {
+      ok: false,
+      kind: "schema",
+      provider,
+      model,
+      rawResponse: lastRaw,
+      error: new Error("Invalid extraction JSON schema.")
+    };
+  };
+  if (preferredProvider === "groq") {
+    if (!hasGroqKey) {
+      if (hasGeminiKey) {
+        return attemptProvider("gemini", geminiModel, true);
+      }
+      return {
+        ok: false,
+        kind: "missing_key",
+        provider: "groq",
+        model: groqModel,
+        rawResponse: "",
+        error: new Error("GROQ_API_KEY is not configured on the server.")
+      };
+    }
+    const groqResult = await attemptProvider("groq", groqModel, false);
+    if (groqResult.ok) return groqResult;
+    if (hasGeminiKey) {
+      return attemptProvider("gemini", geminiModel, true);
+    }
+    return groqResult;
+  }
+  if (!hasGeminiKey) {
+    return {
+      ok: false,
+      kind: "missing_key",
+      provider: "gemini",
+      model: geminiModel,
+      rawResponse: "",
+      error: new Error("GEMINI_API_KEY is not configured on the server.")
+    };
+  }
+  return attemptProvider("gemini", geminiModel, false);
+}
+
+// server/extract.ts
+var GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions";
+var GROQ_SCHEMA_GUIDE = `Return ONLY a JSON object matching this exact schema (no markdown fences, no extra text):
+{
+  "isOpportunity": boolean,
+  "title": string,
+  "category": "scholarship" | "internship" | "job" | "grant" | "fellowship" | "other",
+  "organisation": string | null,
+  "deadline": {
+    "date": string | null,       // YYYY-MM-DD or null if rolling/none/unknown
+    "time": string | null,       // 24h HH:mm ONLY if explicitly given, otherwise null
+    "timezone": string | null,   // IANA timezone ONLY if explicitly stated, otherwise null
+    "sourceText": string | null, // Exact phrase from input where deadline came from
+    "confidence": "high" | "low" | "none",
+    "reason": string | null
+  },
+  "opensOn": string | null,
+  "otherDates": [{ "label": string, "date": string }],
+  "benefits": string[],
+  "eligibility": string[],       // MAX 6 true eligibility rules only
+  "skills": string[],            // Wanted skills/tools for job/internship ONLY; [] otherwise
+  "requirements": string[],      // One separate item per doc/essay/form/fee/interview
+  "applicationUrl": string | null,
+  "missing": string[]
+}`;
 var cachedAi = null;
 function getAiClient() {
   if (!cachedAi) {
@@ -940,9 +1205,9 @@ ${fetched.text}`;
     );
     if (totalBase64Bytes > 10 * 1024 * 1024) {
       const errMsg = "Total screenshot payload exceeds 10 MB limit";
-      let loggedByServer = false;
+      let loggedByServer2 = false;
       if (bearerToken && verifiedUid) {
-        loggedByServer = await writeExtractionLogViaRest({
+        loggedByServer2 = await writeExtractionLogViaRest({
           idToken: bearerToken,
           userId: verifiedUid,
           inputType,
@@ -958,20 +1223,52 @@ ${fetched.text}`;
           message: "Your screenshots are too large (over 10 MB). Remove one or try smaller images.",
           error: errMsg,
           model: GEMINI_MODEL,
-          loggedByServer
+          loggedByServer: loggedByServer2
         }
       };
     }
   }
-  if (!process.env.GEMINI_API_KEY) {
-    const errMsg = "GEMINI_API_KEY is not configured on the server.";
-    let loggedByServer = false;
+  const preferredProvider = resolveAiProvider(process.env.AI_PROVIDER);
+  const groqApiKey = (process.env.GROQ_API_KEY || "").trim();
+  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const groqModel = getGroqModelForInput(inputType);
+  const initialProvider = preferredProvider === "groq" && !groqApiKey && geminiApiKey ? "gemini" : preferredProvider;
+  const initialModel = initialProvider === "groq" ? groqModel : GEMINI_MODEL;
+  const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
+  if (!groqApiKey && !geminiApiKey) {
+    const errMsg = preferredProvider === "groq" ? "GROQ_API_KEY is not configured on the server (and no GEMINI_API_KEY fallback is set)." : "GEMINI_API_KEY is not configured on the server.";
+    let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
-      loggedByServer = await writeExtractionLogViaRest({
+      loggedByServer2 = await writeExtractionLogViaRest({
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
+        model: initialLogModel,
+        rawResponse: "",
+        error: errMsg
+      });
+    }
+    return {
+      status: 500,
+      payload: {
+        ok: false,
+        message: "Reading service API key is not configured on the server.",
+        error: errMsg,
+        provider: initialProvider,
+        model: initialLogModel,
+        loggedByServer: loggedByServer2
+      }
+    };
+  }
+  if (preferredProvider === "gemini" && !geminiApiKey) {
+    const errMsg = "GEMINI_API_KEY is not configured on the server.";
+    let loggedByServer2 = false;
+    if (bearerToken && verifiedUid) {
+      loggedByServer2 = await writeExtractionLogViaRest({
+        idToken: bearerToken,
+        userId: verifiedUid,
+        inputType,
+        model: formatExtractionLogModel("gemini", GEMINI_MODEL),
         rawResponse: "",
         error: errMsg
       });
@@ -982,8 +1279,9 @@ ${fetched.text}`;
         ok: false,
         message: "Gemini API key is not configured on the server.",
         error: errMsg,
-        model: GEMINI_MODEL,
-        loggedByServer
+        provider: "gemini",
+        model: formatExtractionLogModel("gemini", GEMINI_MODEL),
+        loggedByServer: loggedByServer2
       }
     };
   }
@@ -1017,13 +1315,13 @@ ${fetched.text}`;
   }
   if (inputType === "screenshot" && parts.length === 0) {
     const errMsg = "Could not read the uploaded image data.";
-    let loggedByServer = false;
+    let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
-      loggedByServer = await writeExtractionLogViaRest({
+      loggedByServer2 = await writeExtractionLogViaRest({
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
+        model: initialLogModel,
         rawResponse: "",
         error: errMsg
       });
@@ -1034,8 +1332,9 @@ ${fetched.text}`;
         ok: false,
         message: "Could not read the image. Try selecting a PNG, JPG, or WebP screenshot again.",
         error: errMsg,
-        model: GEMINI_MODEL,
-        loggedByServer
+        provider: initialProvider,
+        model: initialLogModel,
+        loggedByServer: loggedByServer2
       }
     };
   }
@@ -1044,121 +1343,95 @@ ${fetched.text}`;
 
 ${textContent}` : "Extract the opportunity details from the attached screenshot(s)."
   });
-  let rawResponse = "";
-  let extractionError = null;
-  try {
+  const callGroq = async (model, correctionHint) => {
+    const userPrompt = textContent ? `Extract the opportunity details from this input:
+
+${textContent}` : "Extract the opportunity details from the attached screenshot(s).";
+    const userContent = inputType === "screenshot" ? [
+      { type: "text", text: userPrompt },
+      ...images.filter((img) => img?.data && img?.mimeType).map((img) => ({
+        type: "image_url",
+        image_url: {
+          url: `data:${img.mimeType};base64,${img.data}`
+        }
+      }))
+    ] : userPrompt;
+    const messages = [
+      { role: "system", content: `${systemInstruction}
+
+${GROQ_SCHEMA_GUIDE}` },
+      { role: "user", content: userContent }
+    ];
+    if (correctionHint) {
+      messages.push({ role: "user", content: correctionHint });
+    }
+    const requestBody = {
+      model,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      messages
+    };
+    if (inputType === "screenshot" && model.startsWith("qwen/")) {
+      requestBody.reasoning_effort = "none";
+    }
+    const res = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqApiKey}`
+      },
+      body: JSON.stringify(requestBody)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = data?.error?.message || `Groq API error (HTTP ${res.status})`;
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return String(data?.choices?.[0]?.message?.content ?? "").trim();
+  };
+  const callGemini = async (model, correctionHint) => {
     const ai = getAiClient();
+    const requestParts = correctionHint ? [...parts, { text: correctionHint }] : parts;
     const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: { parts },
+      model,
+      contents: { parts: requestParts },
       config: {
         systemInstruction,
         responseMimeType: "application/json",
         responseSchema: extractionResponseSchema
       }
     });
-    rawResponse = (response.text ?? "").trim();
-    const parsed = JSON.parse(rawResponse);
-    const validCategories = [
-      "scholarship",
-      "internship",
-      "job",
-      "grant",
-      "fellowship",
-      "other"
-    ];
-    const normalizedCategory = validCategories.includes(parsed.category) ? parsed.category : "other";
-    const dl = parsed.deadline || {
-      date: null,
-      time: null,
-      timezone: null,
-      sourceText: null,
-      confidence: "none",
-      reason: null
-    };
-    const built = buildDeadlineUtcIso({
-      date: dl.date,
-      time: dl.time,
-      timezone: dl.timezone,
-      userTimezone
-    });
-    let finalConfidence = dl.confidence || "none";
-    let finalReason = dl.reason || null;
-    if (!built.deadlineAtIso) {
-      finalConfidence = "none";
-      if (!finalReason) {
-        finalReason = "No closing date was found in the post.";
-      }
-    } else if (built.defaultedTime && finalConfidence === "high") {
-      finalConfidence = "low";
-      if (!finalReason) {
-        finalReason = "The post gives a date but no time, so we used the end of the day.";
-      }
-    }
-    const separated = normalizeEligibilityAndSkills({
-      category: normalizedCategory,
-      eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
-      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
-      requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : []
-    });
-    const normalized = {
-      isOpportunity: Boolean(parsed.isOpportunity),
-      title: (parsed.title || "Untitled opportunity").trim().slice(0, 200),
-      category: normalizedCategory,
-      organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
-      deadline: {
-        date: dl.date || null,
-        time: dl.time || null,
-        timezone: dl.timezone || null,
-        sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
-        confidence: finalConfidence,
-        reason: finalReason
-      },
-      opensOn: parsed.opensOn || null,
-      otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
-      benefits: Array.isArray(parsed.benefits) ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10) : [],
-      eligibility: separated.eligibility,
-      skills: separated.skills,
-      requirements: separated.requirements.slice(0, 20),
-      applicationUrl: parsed.applicationUrl || (inputType === "link" && body.url ? body.url.trim() : null),
-      missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : []
-    };
-    let loggedByServer = false;
+    return (response.text ?? "").trim();
+  };
+  const result = await executeExtractionWithFallback({
+    preferredProvider,
+    hasGroqKey: Boolean(groqApiKey),
+    hasGeminiKey: Boolean(geminiApiKey),
+    groqModel,
+    geminiModel: GEMINI_MODEL,
+    callProvider: (provider, model, correctionHint) => provider === "groq" ? callGroq(model, correctionHint) : callGemini(model, correctionHint)
+  });
+  const logModel = formatExtractionLogModel(result.provider, result.model);
+  if (!result.ok) {
+    const classified = result.kind === "schema" ? {
+      status: 502,
+      userMessage: "We couldn't read the opportunity details in the expected format after retrying. Please try again or paste the text directly.",
+      logError: `Schema validation failed: ${result.schemaError || "invalid output"}`.slice(
+        0,
+        1900
+      )
+    } : classifyExtractionError(result.error);
+    let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
-      loggedByServer = await writeExtractionLogViaRest({
+      loggedByServer2 = await writeExtractionLogViaRest({
         idToken: bearerToken,
         userId: verifiedUid,
         inputType,
-        model: GEMINI_MODEL,
-        rawResponse,
-        error: null
-      });
-    }
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        extraction: normalized,
-        deadlineAtIso: built.deadlineAtIso,
-        resolvedTimezone: built.resolvedTimezone,
-        defaultedTime: built.defaultedTime,
-        model: GEMINI_MODEL,
-        rawResponse: rawResponse.slice(0, 19e3),
-        loggedByServer
-      }
-    };
-  } catch (err) {
-    const classified = classifyExtractionError(err);
-    extractionError = classified.logError;
-    let loggedByServer = false;
-    if (bearerToken && verifiedUid) {
-      loggedByServer = await writeExtractionLogViaRest({
-        idToken: bearerToken,
-        userId: verifiedUid,
-        inputType,
-        model: GEMINI_MODEL,
-        rawResponse,
-        error: extractionError
+        model: logModel,
+        rawResponse: result.rawResponse,
+        error: classified.logError
       });
     }
     return {
@@ -1166,13 +1439,98 @@ ${textContent}` : "Extract the opportunity details from the attached screenshot(
       payload: {
         ok: false,
         message: classified.userMessage,
-        error: extractionError,
-        model: GEMINI_MODEL,
-        rawResponse: rawResponse.slice(0, 19e3),
-        loggedByServer
+        error: classified.logError,
+        provider: result.provider,
+        model: logModel,
+        rawResponse: result.rawResponse.slice(0, 19e3),
+        loggedByServer: loggedByServer2
       }
     };
   }
+  const parsed = result.value;
+  const rawResponse = result.rawResponse;
+  const validCategories = [
+    "scholarship",
+    "internship",
+    "job",
+    "grant",
+    "fellowship",
+    "other"
+  ];
+  const normalizedCategory = validCategories.includes(parsed.category) ? parsed.category : "other";
+  const dl = parsed.deadline;
+  const built = buildDeadlineUtcIso({
+    date: dl.date,
+    time: dl.time,
+    timezone: dl.timezone,
+    userTimezone
+  });
+  let finalConfidence = dl.confidence || "none";
+  let finalReason = dl.reason || null;
+  if (!built.deadlineAtIso) {
+    finalConfidence = "none";
+    if (!finalReason) {
+      finalReason = "No closing date was found in the post.";
+    }
+  } else if (built.defaultedTime && finalConfidence === "high") {
+    finalConfidence = "low";
+    if (!finalReason) {
+      finalReason = "The post gives a date but no time, so we used the end of the day.";
+    }
+  }
+  const separated = normalizeEligibilityAndSkills({
+    category: normalizedCategory,
+    eligibility: Array.isArray(parsed.eligibility) ? parsed.eligibility.map((e) => String(e)) : [],
+    skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
+    requirements: Array.isArray(parsed.requirements) ? parsed.requirements.map((r) => String(r)) : []
+  });
+  const normalized = {
+    isOpportunity: Boolean(parsed.isOpportunity),
+    title: (parsed.title || "Untitled opportunity").trim().slice(0, 200),
+    category: normalizedCategory,
+    organisation: parsed.organisation ? parsed.organisation.trim().slice(0, 200) : null,
+    deadline: {
+      date: dl.date || null,
+      time: dl.time || null,
+      timezone: dl.timezone || null,
+      sourceText: dl.sourceText ? dl.sourceText.trim().slice(0, 500) : null,
+      confidence: finalConfidence,
+      reason: finalReason
+    },
+    opensOn: parsed.opensOn || null,
+    otherDates: Array.isArray(parsed.otherDates) ? parsed.otherDates.slice(0, 10) : [],
+    benefits: Array.isArray(parsed.benefits) ? parsed.benefits.map((b) => String(b).trim()).filter(Boolean).slice(0, 10) : [],
+    eligibility: separated.eligibility,
+    skills: separated.skills,
+    requirements: separated.requirements.slice(0, 20),
+    applicationUrl: parsed.applicationUrl || (inputType === "link" && body.url ? body.url.trim() : null),
+    missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : []
+  };
+  let loggedByServer = false;
+  if (bearerToken && verifiedUid) {
+    loggedByServer = await writeExtractionLogViaRest({
+      idToken: bearerToken,
+      userId: verifiedUid,
+      inputType,
+      model: logModel,
+      rawResponse,
+      error: null
+    });
+  }
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      extraction: normalized,
+      deadlineAtIso: built.deadlineAtIso,
+      resolvedTimezone: built.resolvedTimezone,
+      defaultedTime: built.defaultedTime,
+      provider: result.provider,
+      model: logModel,
+      rawResponse: rawResponse.slice(0, 19e3),
+      loggedByServer
+    }
+  };
 }
 
 // server/remindersService.ts

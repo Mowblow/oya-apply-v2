@@ -108,6 +108,7 @@ export interface ExtractApiResponse {
   deadlineAtIso?: string | null;
   resolvedTimezone?: string;
   defaultedTime?: boolean;
+  provider?: 'groq' | 'gemini';
   model?: string;
   rawResponse?: string;
   loggedByServer?: boolean;
