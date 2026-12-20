@@ -48,7 +48,8 @@ interface AddScreenProps {
     inputType: SourceType,
     model: string,
     rawResponse: string,
-    error: string | null
+    error: string | null,
+    extras?: { rawInput?: string; durationMs?: number }
   ) => Promise<void>;
   profile?: UserProfile | null;
   opportunities?: Opportunity[];
@@ -202,14 +203,16 @@ export function AddScreen({
     inputType: SourceType,
     model: string,
     rawResponse: string,
-    error: string | null
+    error: string | null,
+    extras?: { rawInput?: string; durationMs?: number }
   ) => {
     try {
       await onLogClientFallback(
         inputType,
         model || 'gemini-4-hydrogen',
         rawResponse,
-        error
+        error,
+        extras
       );
     } catch {
       // Never hide extraction UI feedback if client fallback logging fails
@@ -243,6 +246,14 @@ export function AddScreen({
     }
 
     setSubmitting(true);
+    const requestStartedAt = Date.now();
+    const fallbackRawInput =
+      sourceType === 'text'
+        ? inputValue.slice(0, 15000)
+        : sourceType === 'link'
+          ? (detectedUrl || '').slice(0, 2000)
+          : `Screenshots (${draft.images.map((i) => i.name).join(', ')})`;
+
     try {
       const token = await getIdToken();
       const todayDate = new Date().toLocaleDateString('en-CA', {
@@ -295,14 +306,21 @@ export function AddScreen({
             sourceType,
             data?.model || 'gemini-4-hydrogen',
             data?.rawResponse || '',
-            logDetail
+            logDetail,
+            {
+              rawInput: fallbackRawInput,
+              durationMs: data?.durationMs ?? (Date.now() - requestStartedAt),
+            }
           );
         }
         return;
       }
 
       if (!data.loggedByServer && data.model) {
-        await safeLogFallback(sourceType, data.model, data.rawResponse || '', null);
+        await safeLogFallback(sourceType, data.model, data.rawResponse || '', null, {
+          rawInput: fallbackRawInput,
+          durationMs: data.durationMs ?? (Date.now() - requestStartedAt),
+        });
       }
 
       if (!data.extraction.isOpportunity) {
@@ -324,7 +342,10 @@ export function AddScreen({
       const detail = err instanceof Error && err.message ? err.message : 'Network error';
       const msg = `Could not upload or read that post (${detail}). Check your connection and try again.`;
       setErrorMsg(msg);
-      await safeLogFallback(sourceType, 'gemini-4-hydrogen', '', detail);
+      await safeLogFallback(sourceType, 'gemini-4-hydrogen', '', detail, {
+        rawInput: fallbackRawInput,
+        durationMs: Date.now() - requestStartedAt,
+      });
     } finally {
       setSubmitting(false);
     }

@@ -50,10 +50,7 @@ function extractBearerToken(authHeader) {
   return token || null;
 }
 
-// server/extract.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
-import { GoogleGenAI, Type } from "@google/genai";
+// server/adminMetrics.ts
 import { DateTime as DateTime2 } from "luxon";
 
 // src/lib/deadline.ts
@@ -555,6 +552,2086 @@ function normalizeEligibilityAndSkills(params) {
     skills: isJobOrInternship ? skillList.slice(0, 20) : []
   };
 }
+
+// server/adminMetrics.ts
+function toIsoOrNull(val) {
+  if (!val || typeof val !== "string") return null;
+  const ms = Date.parse(val);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toISOString();
+}
+function parseProviderAndModel(rawModel) {
+  const str = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!str) return { provider: "unknown", model: "unknown" };
+  const base = str.split("|")[0].trim();
+  const colonIdx = base.indexOf(":");
+  if (colonIdx > 0) {
+    const provider = base.slice(0, colonIdx).trim().toLowerCase();
+    const model = base.slice(colonIdx + 1).trim();
+    return {
+      provider: provider || "unknown",
+      model: model || "unknown"
+    };
+  }
+  if (base.toLowerCase().includes("gemini")) {
+    return { provider: "gemini", model: base };
+  }
+  if (base.toLowerCase().includes("groq") || base.toLowerCase().includes("oss") || base.toLowerCase().includes("llama")) {
+    return { provider: "groq", model: base };
+  }
+  return { provider: "unknown", model: base };
+}
+function normalizeExtractionFailureReason(errorText) {
+  const raw = (errorText || "").trim();
+  if (!raw) return "Unknown error";
+  const lower = raw.toLowerCase();
+  if (lower.includes("couldn't read enough text") || lower.includes("link fetch failed") || lower.includes("direct=") || lower.includes("invalid url")) {
+    return "Link could not be fetched";
+  }
+  if (lower.includes("schema validation failed") || lower.includes("expected format") || lower.includes("valid json")) {
+    return "Invalid AI JSON output";
+  }
+  if (lower.includes("429") || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "Rate limit (429)";
+  }
+  if (lower.includes("503") || lower.includes("busy") || lower.includes("overloaded")) {
+    return "Model busy / unavailable (503)";
+  }
+  if (lower.includes("413") || lower.includes("too large") || lower.includes("10 mb")) {
+    return "Screenshots over 10 MB (413)";
+  }
+  if (lower.includes("api_key") || lower.includes("not configured on the server")) {
+    return "API key missing on server";
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("abort") || lower.includes("network")) {
+    return "Timeout or network error";
+  }
+  if (lower.includes("does not exist") || lower.includes("model_not_found")) {
+    return "Model unavailable";
+  }
+  return raw.length > 72 ? `${raw.slice(0, 69)}...` : raw;
+}
+function buildAiHealthData(logs) {
+  let succeededReads = 0;
+  let failedReadsCount = 0;
+  let durationSum = 0;
+  let durationCount = 0;
+  const reasonCounts = /* @__PURE__ */ new Map();
+  const pmMap = /* @__PURE__ */ new Map();
+  const failedList = [];
+  for (const log of logs) {
+    const errStr = typeof log.error === "string" && log.error.trim() ? log.error.trim() : null;
+    const isFail = Boolean(errStr);
+    if (isFail) {
+      failedReadsCount += 1;
+    } else {
+      succeededReads += 1;
+    }
+    const durationMs = typeof log.durationMs === "number" && Number.isFinite(log.durationMs) && log.durationMs >= 0 ? Math.round(log.durationMs) : null;
+    if (durationMs !== null) {
+      durationSum += durationMs;
+      durationCount += 1;
+    }
+    const { provider, model } = parseProviderAndModel(log.model);
+    const pmKey = `${provider}::${model}`;
+    const entry = pmMap.get(pmKey) || {
+      provider,
+      model,
+      total: 0,
+      succeeded: 0,
+      failed: 0,
+      durationSum: 0,
+      durationCount: 0
+    };
+    entry.total += 1;
+    if (isFail) entry.failed += 1;
+    else entry.succeeded += 1;
+    if (durationMs !== null) {
+      entry.durationSum += durationMs;
+      entry.durationCount += 1;
+    }
+    pmMap.set(pmKey, entry);
+    if (isFail && errStr) {
+      const reason = normalizeExtractionFailureReason(errStr);
+      reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1);
+      const inputType = log.inputType === "link" || log.inputType === "screenshot" ? log.inputType : "text";
+      const createdAt = toIsoOrNull(log.createdAt) || (/* @__PURE__ */ new Date(0)).toISOString();
+      failedList.push({
+        id: log.id,
+        userId: typeof log.userId === "string" ? log.userId : "",
+        inputType,
+        provider,
+        model,
+        error: errStr,
+        createdAt,
+        rawInput: typeof log.rawInput === "string" && log.rawInput ? log.rawInput : null,
+        durationMs
+      });
+    }
+  }
+  const totalReads = succeededReads + failedReadsCount;
+  const successRate = totalReads > 0 ? Math.round(succeededReads / totalReads * 1e3) / 10 : null;
+  const averageReadTimeMs = durationCount > 0 ? Math.round(durationSum / durationCount) : null;
+  const failuresByReason = Array.from(reasonCounts.entries()).map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+  const providerModelBreakdown = Array.from(pmMap.values()).map((e) => ({
+    provider: e.provider,
+    model: e.model,
+    total: e.total,
+    succeeded: e.succeeded,
+    failed: e.failed,
+    successRate: e.total > 0 ? Math.round(e.succeeded / e.total * 1e3) / 10 : null,
+    averageReadTimeMs: e.durationCount > 0 ? Math.round(e.durationSum / e.durationCount) : null
+  })).sort((a, b) => b.total - a.total);
+  const failedReads = failedList.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 50);
+  return {
+    totalReads,
+    succeededReads,
+    failedReadsCount,
+    successRate,
+    averageReadTimeMs,
+    failuresByReason,
+    providerModelBreakdown,
+    failedReads
+  };
+}
+function normalizeFeedbackItems(docs) {
+  return docs.map((d) => {
+    const rawType = d.type;
+    const type = rawType === "bug" || rawType === "complaint" || rawType === "idea" || rawType === "question" ? rawType : "bug";
+    const rawStatus = d.status;
+    const status = rawStatus === "new" || rawStatus === "in_progress" || rawStatus === "resolved" ? rawStatus : "new";
+    const createdAt = toIsoOrNull(d.createdAt) || (/* @__PURE__ */ new Date(0)).toISOString();
+    const updatedAt = toIsoOrNull(d.updatedAt) || createdAt;
+    const screenshot = typeof d.screenshotDataUrl === "string" && /^data:image\/[a-z0-9.+-]+;base64,/i.test(d.screenshotDataUrl) ? d.screenshotDataUrl : null;
+    return {
+      id: d.id,
+      userId: typeof d.userId === "string" ? d.userId : "",
+      email: typeof d.email === "string" ? d.email : "",
+      type,
+      message: typeof d.message === "string" ? d.message : "",
+      screenshotDataUrl: screenshot,
+      canContact: d.canContact === true,
+      page: typeof d.page === "string" ? d.page : "/",
+      device: typeof d.device === "string" ? d.device : "Unknown device",
+      appVersion: typeof d.appVersion === "string" ? d.appVersion : "1.0.0",
+      status,
+      adminNote: typeof d.adminNote === "string" && d.adminNote.trim() ? d.adminNote : null,
+      createdAt,
+      updatedAt
+    };
+  }).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+function computeAdminDashboardData(params) {
+  const tz = resolveValidTimezone(params.timezone, "Africa/Lagos");
+  const nowMs = params.nowMs ?? Date.now();
+  const nowDt = DateTime2.fromMillis(nowMs, { zone: "utc" }).setZone(tz);
+  const startOfTodayMs = nowDt.startOf("day").toMillis();
+  const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1e3;
+  const oppCountByUser = /* @__PURE__ */ new Map();
+  let iveAppliedTaps = 0;
+  for (const opp of params.opportunities) {
+    const uid = typeof opp.userId === "string" ? opp.userId : "";
+    if (uid) {
+      oppCountByUser.set(uid, (oppCountByUser.get(uid) || 0) + 1);
+    }
+    if (opp.status === "applied" || Boolean(toIsoOrNull(opp.appliedAt))) {
+      iveAppliedTaps += 1;
+    }
+  }
+  let newUsersToday = 0;
+  let newUsersThisWeek = 0;
+  let usersWithTwoPlusOpps = 0;
+  const users = params.users.map((u) => {
+    const uid = typeof u.userId === "string" && u.userId ? u.userId : u.id;
+    const createdAt = toIsoOrNull(u.createdAt);
+    const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+    if (!Number.isNaN(createdMs)) {
+      if (createdMs >= startOfTodayMs) newUsersToday += 1;
+      if (createdMs >= sevenDaysAgoMs) newUsersThisWeek += 1;
+    }
+    const opportunitiesCount = oppCountByUser.get(uid) || 0;
+    if (opportunitiesCount >= 2) {
+      usersWithTwoPlusOpps += 1;
+    }
+    return {
+      userId: uid,
+      fullName: typeof u.fullName === "string" && u.fullName.trim() ? u.fullName.trim() : "Student",
+      email: typeof u.email === "string" ? u.email : "",
+      createdAt,
+      lastActiveAt: toIsoOrNull(u.lastActiveAt),
+      opportunitiesCount,
+      onboarded: u.onboarded === true,
+      remindersEnabled: u.remindersEnabled !== false
+    };
+  });
+  users.sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+    return tb - ta;
+  });
+  let readsToday = 0;
+  for (const log of params.extractionLogs) {
+    const createdAt = toIsoOrNull(log.createdAt);
+    const ms = createdAt ? Date.parse(createdAt) : NaN;
+    if (!Number.isNaN(ms) && ms >= startOfTodayMs) {
+      readsToday += 1;
+    }
+  }
+  const aiHealth = buildAiHealthData(params.extractionLogs);
+  const feedback = normalizeFeedbackItems(params.feedback);
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    timezone: tz,
+    overview: {
+      totalUsers: params.users.length,
+      newUsersToday,
+      newUsersThisWeek,
+      usersWithTwoPlusOpps,
+      totalOpportunities: params.opportunities.length,
+      iveAppliedTaps,
+      readsToday,
+      readSuccessRate: aiHealth.successRate,
+      remindersSentThisWeek: params.reminders.counts.sent,
+      remindersFailedThisWeek: params.reminders.counts.failed
+    },
+    users,
+    aiHealth,
+    reminders: params.reminders,
+    feedback
+  };
+}
+function filterAndSortReminders(items) {
+  let scheduled = 0;
+  let sent = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const item of items) {
+    if (item.status === "scheduled") scheduled += 1;
+    else if (item.status === "sent") sent += 1;
+    else if (item.status === "failed") failed += 1;
+    else if (item.status === "cancelled") cancelled += 1;
+  }
+  return { scheduled, sent, failed, cancelled };
+}
+
+// server/firestoreRest.ts
+function decodeFirestoreValue(val) {
+  if (!val || typeof val !== "object") return null;
+  if ("nullValue" in val) return null;
+  if (typeof val.stringValue === "string") return val.stringValue;
+  if (typeof val.booleanValue === "boolean") return val.booleanValue;
+  if (typeof val.integerValue === "string") {
+    const n = Number(val.integerValue);
+    return Number.isFinite(n) ? n : val.integerValue;
+  }
+  if (typeof val.doubleValue === "number") return val.doubleValue;
+  if (typeof val.timestampValue === "string") return val.timestampValue;
+  if (val.arrayValue) {
+    return (val.arrayValue.values || []).map((item) => decodeFirestoreValue(item));
+  }
+  if (val.mapValue) {
+    const out = {};
+    for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+function decodeFirestoreDocument(doc) {
+  const parts = doc.name.split("/");
+  const id = parts[parts.length - 1] || "";
+  const result = { id };
+  for (const [k, v] of Object.entries(doc.fields || {})) {
+    result[k] = decodeFirestoreValue(v);
+  }
+  if (!result.createdAt && doc.createTime) {
+    result.createdAt = doc.createTime;
+  }
+  if (!result.updatedAt && doc.updateTime) {
+    result.updatedAt = doc.updateTime;
+  }
+  return result;
+}
+async function listFirestoreCollection(collectionName, idToken, maxDocs = 3e3) {
+  const cfg = getFirebaseConfig();
+  if (!cfg?.projectId || !cfg.firestoreDatabaseId) {
+    throw new Error("Firebase project configuration is missing.");
+  }
+  const base = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(collectionName)}`;
+  const docs = [];
+  let pageToken;
+  while (docs.length < maxDocs) {
+    const url = new URL(base);
+    url.searchParams.set("pageSize", "300");
+    if (pageToken) {
+      url.searchParams.set("pageToken", pageToken);
+    }
+    const res = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${idToken}`
+      }
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      const err = new Error(
+        `Firestore REST list failed (${collectionName}, HTTP ${res.status}): ${errText.slice(0, 200)}`
+      );
+      err.status = res.status;
+      throw err;
+    }
+    const data = await res.json();
+    for (const d of data.documents || []) {
+      docs.push(decodeFirestoreDocument(d));
+    }
+    if (!data.nextPageToken || (data.documents || []).length === 0) {
+      break;
+    }
+    pageToken = data.nextPageToken;
+  }
+  return docs;
+}
+async function updateFeedbackDocViaRest(params) {
+  const cfg = getFirebaseConfig();
+  if (!cfg?.projectId || !cfg.firestoreDatabaseId) {
+    return { ok: false, status: 500, message: "Firebase configuration is missing." };
+  }
+  const docName = `projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId}/documents/feedback/${params.feedbackId}`;
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents:commit`;
+  const fields = {
+    status: { stringValue: params.status },
+    adminNote: params.adminNote && params.adminNote.trim() ? { stringValue: params.adminNote.trim().slice(0, 2e3) } : { nullValue: null }
+  };
+  const res = await fetch(commitUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.idToken}`
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          currentDocument: { exists: true },
+          updateMask: { fieldPaths: ["status", "adminNote"] },
+          update: {
+            name: docName,
+            fields
+          },
+          updateTransforms: [
+            {
+              fieldPath: "updatedAt",
+              setToServerValue: "REQUEST_TIME"
+            }
+          ]
+        }
+      ]
+    })
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    return {
+      ok: false,
+      status: res.status === 404 ? 404 : res.status === 403 ? 403 : 502,
+      message: `Could not update feedback (${res.status}): ${errText.slice(0, 160)}`
+    };
+  }
+  return { ok: true };
+}
+
+// server/remindersDb.ts
+import { Pool } from "pg";
+var pool = null;
+var cachedPoolUrl = null;
+var schemaReadyPromise = null;
+function getRemindersDbUrl() {
+  const raw = (process.env.REMINDERS_DATABASE_URL || process.env.DATABASE_URL || "").trim();
+  return raw || null;
+}
+function isRemindersDbConfigured() {
+  return getRemindersDbUrl() !== null;
+}
+function validateRemindersDbUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "REMINDERS_DATABASE_URL is empty." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      valid: false,
+      reason: "REMINDERS_DATABASE_URL is not a valid postgresql:// connection string."
+    };
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    return {
+      valid: false,
+      reason: `REMINDERS_DATABASE_URL must start with postgresql:// or postgres:// (found ${parsed.protocol}).`
+    };
+  }
+  if (!parsed.hostname) {
+    return {
+      valid: false,
+      reason: "REMINDERS_DATABASE_URL is missing a database host."
+    };
+  }
+  return { valid: true };
+}
+function describeRemindersDbError(err) {
+  const parts = [];
+  if (err && typeof err === "object") {
+    const anyErr = err;
+    if (anyErr.code) parts.push(String(anyErr.code));
+    if (anyErr.message) parts.push(String(anyErr.message));
+    if (Array.isArray(anyErr.errors)) {
+      for (const inner of anyErr.errors) {
+        if (inner && typeof inner === "object") {
+          const iErr = inner;
+          if (iErr.code) parts.push(String(iErr.code));
+          if (iErr.message) parts.push(String(iErr.message));
+        }
+      }
+    }
+  } else if (err) {
+    parts.push(String(err));
+  }
+  const combined = parts.join(" ");
+  const lower = combined.toLowerCase();
+  if (combined.includes("ETIMEDOUT") || combined.includes("ECONNREFUSED") || combined.includes("ENOTFOUND") || lower.includes("connection timeout") || lower.includes("timed out")) {
+    return "Could not reach your reminders Postgres database (connection timed out). In Supabase, use the Session Pooler URI (aws-0-...pooler.supabase.com) instead of the direct db. host or https:// project URL, or use Neon\u2019s connection string.";
+  }
+  if (combined.includes("password authentication failed") || combined.includes("28P01")) {
+    return "Reminders database rejected the username or password. Double-check REMINDERS_DATABASE_URL in Secrets.";
+  }
+  return parts.find((p) => p.trim().length > 0) || "Could not connect to the reminders database.";
+}
+function getRemindersPoolResult() {
+  const url = getRemindersDbUrl();
+  if (!url) return { pool: null };
+  const validation = validateRemindersDbUrl(url);
+  if (!validation.valid) {
+    return { pool: null, error: validation.reason };
+  }
+  if (!pool || cachedPoolUrl !== url) {
+    if (pool && cachedPoolUrl !== url) {
+      void pool.end().catch(() => {
+      });
+      schemaReadyPromise = null;
+    }
+    cachedPoolUrl = url;
+    const isLocal = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("sslmode=disable");
+    const nextPool = new Pool({
+      connectionString: url,
+      max: 5,
+      connectionTimeoutMillis: 6e3,
+      idleTimeoutMillis: 3e4,
+      ssl: isLocal ? false : { rejectUnauthorized: false }
+    });
+    nextPool.on("error", (err) => {
+      console.error("[reminders-db] Idle client error:", err.message);
+    });
+    pool = nextPool;
+  }
+  return { pool };
+}
+async function ensureRemindersSchema(dbPool) {
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      await dbPool.query(`
+        CREATE TABLE IF NOT EXISTS reminder_users (
+          user_id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          first_name TEXT NOT NULL DEFAULT 'Friend',
+          timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
+          reminders_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          unsubscribe_token TEXT NOT NULL UNIQUE,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS reminder_opportunities (
+          opportunity_id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          benefits TEXT NOT NULL DEFAULT '',
+          requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
+          completed_requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
+          application_url TEXT NOT NULL DEFAULT '',
+          deadline_at TIMESTAMPTZ,
+          status TEXT NOT NULL DEFAULT 'saved',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS scheduled_reminders (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          opportunity_id TEXT NOT NULL REFERENCES reminder_opportunities(opportunity_id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          send_at TIMESTAMPTZ NOT NULL,
+          local_send_date TEXT NOT NULL,
+          sent_at TIMESTAMPTZ,
+          cancelled_at TIMESTAMPTZ,
+          failed_at TIMESTAMPTZ,
+          last_error TEXT,
+          action_token TEXT NOT NULL UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+        ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS last_error TEXT;
+
+        CREATE TABLE IF NOT EXISTS reminder_attempts (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          recipient_email TEXT NOT NULL DEFAULT '',
+          opportunity_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          reminder_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          opportunity_titles JSONB NOT NULL DEFAULT '[]'::jsonb,
+          status TEXT NOT NULL,
+          error TEXT,
+          attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS reminder_daily_sends (
+          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
+          local_date TEXT NOT NULL,
+          sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (user_id, local_date)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_due
+          ON scheduled_reminders (send_at)
+          WHERE sent_at IS NULL AND cancelled_at IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_opp
+          ON scheduled_reminders (opportunity_id);
+
+        CREATE INDEX IF NOT EXISTS idx_reminder_attempts_attempted_at
+          ON reminder_attempts (attempted_at DESC);
+      `);
+    })().catch((err) => {
+      schemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return schemaReadyPromise;
+}
+
+// server/remindersService.ts
+import crypto from "node:crypto";
+import { DateTime as DateTime3 } from "luxon";
+
+// server/emailTemplate.ts
+function escapeHtml(raw) {
+  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function sanitizeHttpUrl(raw) {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function selectRequirementsForEmail(requirements, completedRequirements, isFirstEmail) {
+  const cleaned = requirements.map((r) => r.trim()).filter(Boolean);
+  if (isFirstEmail) {
+    return cleaned;
+  }
+  const doneSet = new Set(completedRequirements.map((r) => r.trim()));
+  return cleaned.filter((r) => !doneSet.has(r));
+}
+function buildReminderEmail(params) {
+  const firstName = (params.firstName || "Friend").trim() || "Friend";
+  const tz = resolveValidTimezone(params.timezone, "Africa/Lagos");
+  const baseUrl = params.appBaseUrl.replace(/\/+$/, "");
+  const soonest = params.items[0];
+  const timeLeft = formatTimeLeftForSubject(soonest.deadlineAtIso, tz, params.nowIso);
+  const subject = params.items.length === 1 ? `${firstName}, ${soonest.title} closes in ${timeLeft}` : `${firstName}, ${soonest.title} closes in ${timeLeft} (+${params.items.length - 1} more)`;
+  const unsubscribeUrl = `${baseUrl}/api/unsubscribe?token=${encodeURIComponent(params.unsubscribeToken)}`;
+  const cardsHtml = params.items.map((item) => {
+    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
+    const benefitLine = item.benefits.trim() || "See the official post for full benefits.";
+    const checklist = selectRequirementsForEmail(
+      item.requirements,
+      item.completedRequirements,
+      item.isFirstEmailForOpportunity
+    );
+    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
+    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
+    let checklistHtml = "";
+    if (item.requirements.length > 0) {
+      const heading = item.isFirstEmailForOpportunity ? "What you need" : "Still left on your checklist";
+      if (checklist.length > 0) {
+        const rows = checklist.map((req) => `<li style="margin:4px 0;color:#4e5a6a;">${escapeHtml(req)}</li>`).join("");
+        checklistHtml = `
+            <p style="margin:14px 0 6px 0;font-weight:700;color:#17253a;">${escapeHtml(heading)}</p>
+            <ul style="margin:0 0 14px 18px;padding:0;">${rows}</ul>
+          `;
+      } else {
+        checklistHtml = `
+            <p style="margin:14px 0;color:#2b6e26;font-weight:700;">All checklist items ticked off \u2014 ready to submit!</p>
+          `;
+      }
+    }
+    return `
+        <div style="background:#eef3f8;border:1px solid #c9d3de;border-radius:16px;padding:18px;margin-bottom:16px;">
+          <h2 style="margin:0 0 6px 0;font-size:20px;line-height:1.3;color:#17253a;">${escapeHtml(item.title)}</h2>
+          <p style="margin:0 0 10px 0;font-size:15px;font-weight:700;color:#17253a;">Closes: ${escapeHtml(closingExact)}</p>
+          <p style="margin:0 0 12px 0;font-size:15px;line-height:1.5;color:#4e5a6a;"><strong style="color:#17253a;">What you get:</strong> ${escapeHtml(benefitLine)}</p>
+          ${checklistHtml}
+          <div style="margin-top:16px;">
+            <a href="${escapeHtml(applyHref)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:10px;">Open the application</a>
+          </div>
+          <p style="margin:14px 0 0 0;font-size:14px;">
+            <a href="${escapeHtml(appliedHref)}" style="color:#17253a;text-decoration:underline;">I've already applied, stop reminding me</a>
+          </p>
+        </div>
+      `;
+  }).join("");
+  const html = `<!doctype html>
+<html lang="en">
+  <body style="margin:0;padding:0;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
+    <div style="max-width:560px;margin:0 auto;padding:24px 16px;">
+      <p style="margin:0 0 8px 0;font-size:18px;font-weight:700;color:#17253a;">Hi ${escapeHtml(firstName)},</p>
+      <p style="margin:0 0 18px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">Quick nudge from Oya Apply so this deadline does not slip past you.</p>
+      ${cardsHtml}
+      <hr style="border:none;border-top:1px solid #c9d3de;margin:24px 0 14px 0;" />
+      <p style="margin:0;font-size:13px;line-height:1.5;color:#4e5a6a;">
+        You're receiving this because email reminders are turned on in Oya Apply.
+        <a href="${escapeHtml(unsubscribeUrl)}" style="color:#4e5a6a;text-decoration:underline;">Unsubscribe from reminder emails</a>
+      </p>
+    </div>
+  </body>
+</html>`;
+  const textParts = params.items.map((item) => {
+    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
+    const benefitLine = item.benefits.trim() || "See official post for details.";
+    const checklist = selectRequirementsForEmail(
+      item.requirements,
+      item.completedRequirements,
+      item.isFirstEmailForOpportunity
+    );
+    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
+    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
+    const lines = [
+      item.title,
+      `Closes: ${closingExact}`,
+      `What you get: ${benefitLine}`
+    ];
+    if (checklist.length > 0) {
+      lines.push(item.isFirstEmailForOpportunity ? "What you need:" : "Still unticked:");
+      for (const req of checklist) lines.push(`- ${req}`);
+    }
+    lines.push(`Open the application: ${applyHref}`);
+    lines.push(`I've already applied, stop reminding me: ${appliedHref}`);
+    return lines.join("\n");
+  });
+  const text = [
+    `Hi ${firstName},`,
+    "",
+    "Quick nudge from Oya Apply so this deadline does not slip past you.",
+    "",
+    textParts.join("\n\n---\n\n"),
+    "",
+    `Unsubscribe: ${unsubscribeUrl}`
+  ].join("\n");
+  return { subject, html, text };
+}
+function buildActionPageHtml(params) {
+  const safeAppUrl = sanitizeHttpUrl(params.appUrl) || "/";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${escapeHtml(params.title)} \u2014 Oya Apply</title>
+  </head>
+  <body style="margin:0;padding:24px;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,sans-serif;">
+    <main style="max-width:460px;margin:48px auto;background:#eef3f8;border:1px solid #c9d3de;border-radius:20px;padding:24px;">
+      <h1 style="margin:0 0 12px 0;font-size:26px;line-height:1.25;color:#17253a;">${escapeHtml(params.title)}</h1>
+      <p style="margin:0 0 22px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">${escapeHtml(params.message)}</p>
+      <a href="${escapeHtml(safeAppUrl)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:12px;">Back to Oya Apply</a>
+    </main>
+  </body>
+</html>`;
+}
+
+// server/mailer.ts
+import nodemailer from "nodemailer";
+var cachedTransport = null;
+var cachedTransportKey = null;
+function getGmailSmtpConfig(env = process.env) {
+  const user = (env.GMAIL_USER || "").trim();
+  const appPassword = (env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
+  if (!user || !appPassword) return null;
+  return {
+    user,
+    appPassword,
+    from: `Oya Apply <${user}>`
+  };
+}
+function getMissingGmailConfigMessage(env = process.env) {
+  const missing = [];
+  if (!(env.GMAIL_USER || "").trim()) missing.push("GMAIL_USER");
+  if (!(env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "")) missing.push("GMAIL_APP_PASSWORD");
+  if (missing.length === 0) return "";
+  return `Gmail email sending is not set up yet \u2014 add ${missing.join(" and ")} in Secrets.`;
+}
+function isValidRecipientEmail(email) {
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (/[\r\n]/.test(trimmed)) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+function describeGmailSmtpError(err) {
+  const anyErr = err && typeof err === "object" ? err : {};
+  const code = String(anyErr.code || "").toUpperCase();
+  const responseCode = Number(anyErr.responseCode || 0);
+  const rawText = [anyErr.response, anyErr.message].filter(Boolean).join(" ");
+  const lower = rawText.toLowerCase();
+  if (code === "EAUTH" || responseCode === 535 || responseCode === 534 || lower.includes("invalid login") || lower.includes("username and password not accepted") || lower.includes("badcredentials") || lower.includes("application-specific password") || lower.includes("authentication failed")) {
+    return {
+      status: 502,
+      isAuthError: true,
+      message: "Gmail rejected the login. Check that GMAIL_USER is the full Gmail address and GMAIL_APP_PASSWORD is a 16-character Google App Password (with 2-Step Verification enabled), not your normal Gmail password."
+    };
+  }
+  if (code === "EENVELOPE" || responseCode === 550 || responseCode === 553 || lower.includes("recipient address rejected")) {
+    return {
+      status: 400,
+      isAuthError: false,
+      message: "Gmail rejected the recipient email address. Double-check the address and try again."
+    };
+  }
+  if (code === "ETIMEDOUT" || code === "ECONNECTION" || code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ESOCKET" || lower.includes("timed out") || lower.includes("connection closed")) {
+    return {
+      status: 502,
+      isAuthError: false,
+      message: "Could not connect to Gmail SMTP (smtp.gmail.com:465). Please try again in a moment."
+    };
+  }
+  return {
+    status: 502,
+    isAuthError: false,
+    message: "Gmail could not send this email right now. Double-check GMAIL_USER and GMAIL_APP_PASSWORD in Secrets."
+  };
+}
+function getGmailTransporter(config) {
+  const key = `${config.user}\0${config.appPassword}`;
+  if (!cachedTransport || cachedTransportKey !== key) {
+    if (cachedTransport) {
+      cachedTransport.close();
+    }
+    cachedTransport = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      auth: {
+        user: config.user,
+        pass: config.appPassword
+      },
+      connectionTimeout: 1e4,
+      greetingTimeout: 1e4,
+      socketTimeout: 15e3
+    });
+    cachedTransportKey = key;
+  }
+  return cachedTransport;
+}
+async function sendEmailViaGmail(params) {
+  const config = getGmailSmtpConfig();
+  if (!config) {
+    return {
+      ok: false,
+      status: 503,
+      isAuthError: false,
+      message: getMissingGmailConfigMessage()
+    };
+  }
+  const recipient = params.to.trim();
+  if (!isValidRecipientEmail(recipient)) {
+    return {
+      ok: false,
+      status: 400,
+      isAuthError: false,
+      message: "Please enter a valid recipient email address."
+    };
+  }
+  const cleanSubject = params.subject.replace(/[\r\n]+/g, " ").trim();
+  const transporter = getGmailTransporter(config);
+  try {
+    const info = await transporter.sendMail({
+      from: config.from,
+      to: recipient,
+      subject: cleanSubject,
+      html: params.html,
+      text: params.text
+    });
+    return { ok: true, messageId: info.messageId };
+  } catch (err) {
+    const described = describeGmailSmtpError(err);
+    return {
+      ok: false,
+      status: described.status,
+      isAuthError: described.isAuthError,
+      message: described.message
+    };
+  }
+}
+
+// server/remindersService.ts
+function generateToken() {
+  return crypto.randomBytes(16).toString("hex");
+}
+function isCronSecretMatch(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+function resolveAppBaseUrl(requestOrigin) {
+  const configured = (process.env.APP_URL || "").trim();
+  if (configured && configured !== "MY_APP_URL") {
+    return configured.replace(/\/+$/, "");
+  }
+  if (requestOrigin && requestOrigin.trim()) {
+    return requestOrigin.trim().replace(/\/+$/, "");
+  }
+  return "http://localhost:3000";
+}
+var testEmailRateLimits = /* @__PURE__ */ new Map();
+function isTestEmailRateLimited(uid) {
+  const now = Date.now();
+  const windowMs = 6e4;
+  const maxPerWindow = 5;
+  const recent = (testEmailRateLimits.get(uid) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxPerWindow) {
+    testEmailRateLimits.set(uid, recent);
+    return true;
+  }
+  recent.push(now);
+  testEmailRateLimits.set(uid, recent);
+  return false;
+}
+async function upsertUserRow(client, uid, email, firstName, timezone, remindersEnabled) {
+  const tz = resolveValidTimezone(timezone, "Africa/Lagos");
+  const unsubToken = generateToken();
+  const res = await client.query(
+    `INSERT INTO reminder_users (user_id, email, first_name, timezone, reminders_enabled, unsubscribe_token, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       email = EXCLUDED.email,
+       first_name = EXCLUDED.first_name,
+       timezone = EXCLUDED.timezone,
+       reminders_enabled = EXCLUDED.reminders_enabled,
+       updated_at = NOW()
+     RETURNING unsubscribe_token`,
+    [
+      uid,
+      email.slice(0, 200),
+      (firstName || "Friend").slice(0, 80),
+      tz,
+      remindersEnabled,
+      unsubToken
+    ]
+  );
+  return res.rows[0].unsubscribe_token;
+}
+async function handleSyncReminders(user, body) {
+  if (!isRemindersDbConfigured()) {
+    return { status: 200, payload: { ok: true, dbConfigured: false } };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    console.warn("[reminders] Invalid DB config:", configError);
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        message: configError || "Invalid REMINDERS_DATABASE_URL."
+      }
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const userEmail = (body.user?.email || user.email || `${user.uid}@users.oyaapply.local`).trim();
+    const userFirstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || userEmail.split("@")[0] || "Friend").trim();
+    const userTimezone = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
+    const remindersEnabled = typeof body.user?.remindersEnabled === "boolean" ? body.user.remindersEnabled : true;
+    if (body.action === "delete_account") {
+      await client.query("DELETE FROM reminder_users WHERE user_id = $1", [user.uid]);
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    await upsertUserRow(client, user.uid, userEmail, userFirstName, userTimezone, remindersEnabled);
+    if (body.action === "sync_user") {
+      if (!remindersEnabled) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
+          [user.uid]
+        );
+      } else {
+        await client.query(
+          `UPDATE scheduled_reminders sr
+           SET cancelled_at = NULL, updated_at = NOW()
+           FROM reminder_opportunities o
+           WHERE sr.opportunity_id = o.opportunity_id
+             AND sr.user_id = $1
+             AND o.status = 'saved'
+             AND sr.sent_at IS NULL
+             AND sr.send_at > NOW()`,
+          [user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "delete_opportunity") {
+      const oppId = (body.opportunityId || "").trim();
+      if (oppId) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
+          [oppId, user.uid]
+        );
+        await client.query(
+          "DELETE FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+          [oppId, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "sync_checklist") {
+      const oppId = (body.opportunityId || "").trim();
+      const completed = Array.isArray(body.completedRequirements) ? body.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      if (oppId) {
+        await client.query(
+          `UPDATE reminder_opportunities
+           SET completed_requirements = $1::jsonb, updated_at = NOW()
+           WHERE opportunity_id = $2 AND user_id = $3`,
+          [JSON.stringify(completed), oppId, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    if (body.action === "sync_opportunity" && body.opportunity?.id) {
+      const opp = body.opportunity;
+      const status = opp.status === "applied" || opp.status === "closed" ? opp.status : "saved";
+      const deadlineIso = opp.deadlineAt || null;
+      const reqs = Array.isArray(opp.requirements) ? opp.requirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      const completedReqs = Array.isArray(opp.completedRequirements) ? opp.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
+      const existingOpp = await client.query(
+        "SELECT deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+        [opp.id, user.uid]
+      );
+      const prevDeadlineIso = existingOpp.rows[0]?.deadline_at ? existingOpp.rows[0].deadline_at.toISOString() : null;
+      const deadlineChanged = existingOpp.rows.length === 0 || prevDeadlineIso !== deadlineIso;
+      await client.query(
+        `INSERT INTO reminder_opportunities
+          (opportunity_id, user_id, title, benefits, requirements, completed_requirements, application_url, deadline_at, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, NOW())
+         ON CONFLICT (opportunity_id) DO UPDATE SET
+           title = EXCLUDED.title,
+           benefits = EXCLUDED.benefits,
+           requirements = EXCLUDED.requirements,
+           completed_requirements = EXCLUDED.completed_requirements,
+           application_url = EXCLUDED.application_url,
+           deadline_at = EXCLUDED.deadline_at,
+           status = EXCLUDED.status,
+           updated_at = NOW()
+         WHERE reminder_opportunities.user_id = EXCLUDED.user_id`,
+        [
+          opp.id,
+          user.uid,
+          opp.title.slice(0, 200),
+          (opp.benefits || "").slice(0, 2e3),
+          JSON.stringify(reqs),
+          JSON.stringify(completedReqs),
+          (opp.applicationUrl || "").slice(0, 1e3),
+          deadlineIso,
+          status
+        ]
+      );
+      if (status === "applied") {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NOW(), updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
+          [opp.id, user.uid]
+        );
+      } else if (deadlineChanged) {
+        await client.query(
+          `DELETE FROM scheduled_reminders
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
+          [opp.id, user.uid]
+        );
+        if (deadlineIso && status === "saved") {
+          const schedule = computeReminderSchedule(deadlineIso, userTimezone);
+          for (const slot of schedule.upcoming) {
+            const remId = `${opp.id}_${slot.kind}`;
+            await client.query(
+              `INSERT INTO scheduled_reminders
+                (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
+               VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
+               ON CONFLICT (id) DO UPDATE SET
+                 send_at = EXCLUDED.send_at,
+                 local_send_date = EXCLUDED.local_send_date,
+                 sent_at = NULL,
+                 cancelled_at = EXCLUDED.cancelled_at,
+                 updated_at = NOW()`,
+              [
+                remId,
+                user.uid,
+                opp.id,
+                slot.kind,
+                slot.sendAtIso,
+                slot.localDate,
+                remindersEnabled ? null : (/* @__PURE__ */ new Date()).toISOString(),
+                generateToken()
+              ]
+            );
+          }
+        }
+      } else if (status === "saved" && remindersEnabled) {
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET cancelled_at = NULL, updated_at = NOW()
+           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND send_at > NOW()`,
+          [opp.id, user.uid]
+        );
+      }
+      await client.query("COMMIT");
+      return { status: 200, payload: { ok: true, dbConfigured: true } };
+    }
+    await client.query("COMMIT");
+    return { status: 400, payload: { ok: false, message: "Unsupported sync action." } };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    const msg = describeRemindersDbError(err);
+    console.warn("[reminders] Sync skipped due to DB error:", msg);
+    return {
+      status: 200,
+      payload: { ok: false, dbConfigured: true, dbReachable: false, message: msg }
+    };
+  } finally {
+    client?.release();
+  }
+}
+async function handleGetAppliedUpdates(user) {
+  if (!isRemindersDbConfigured()) {
+    return {
+      status: 200,
+      payload: { ok: true, dbConfigured: false, appliedOpportunityIds: [] }
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        appliedOpportunityIds: [],
+        message: configError || "Invalid REMINDERS_DATABASE_URL."
+      }
+    };
+  }
+  try {
+    await ensureRemindersSchema(pool2);
+    const oppRes = await pool2.query(
+      `SELECT opportunity_id FROM reminder_opportunities WHERE user_id = $1 AND status = 'applied'`,
+      [user.uid]
+    );
+    const userRes = await pool2.query(
+      `SELECT reminders_enabled FROM reminder_users WHERE user_id = $1`,
+      [user.uid]
+    );
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        dbConfigured: true,
+        dbReachable: true,
+        appliedOpportunityIds: oppRes.rows.map((r) => r.opportunity_id),
+        remindersEnabled: userRes.rows[0]?.reminders_enabled
+      }
+    };
+  } catch (err) {
+    const msg = describeRemindersDbError(err);
+    console.warn("[reminders] Applied-updates check skipped due to DB error:", msg);
+    return {
+      status: 200,
+      payload: {
+        ok: false,
+        dbConfigured: true,
+        dbReachable: false,
+        appliedOpportunityIds: [],
+        message: msg
+      }
+    };
+  }
+}
+async function handleSendDueReminders(cronSecretHeader, requestOrigin) {
+  if (!isCronSecretMatch(cronSecretHeader, process.env.CRON_SECRET)) {
+    return { status: 401, payload: { ok: false, message: "Unauthorized cron secret." } };
+  }
+  if (!getGmailSmtpConfig()) {
+    return {
+      status: 503,
+      payload: { ok: false, message: getMissingGmailConfigMessage() }
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: configError || "REMINDERS_DATABASE_URL is not configured."
+      }
+    };
+  }
+  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+  let client = null;
+  let emailsSent = 0;
+  let remindersMarkedSent = 0;
+  const failures = [];
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const dueRes = await client.query(
+      `SELECT
+         sr.id,
+         sr.user_id,
+         sr.opportunity_id,
+         sr.kind,
+         sr.send_at,
+         sr.action_token,
+         u.email,
+         u.first_name,
+         u.timezone,
+         u.unsubscribe_token,
+         o.title,
+         o.benefits,
+         o.requirements,
+         o.completed_requirements,
+         o.application_url,
+         o.deadline_at,
+         (
+           SELECT COUNT(*)::text
+           FROM scheduled_reminders sr_prev
+           WHERE sr_prev.opportunity_id = o.opportunity_id
+             AND sr_prev.sent_at IS NOT NULL
+         ) AS prior_sent_count
+       FROM scheduled_reminders sr
+       JOIN reminder_users u ON u.user_id = sr.user_id
+       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
+       WHERE sr.send_at <= NOW()
+         AND sr.sent_at IS NULL
+         AND sr.cancelled_at IS NULL
+         AND u.reminders_enabled = TRUE
+         AND o.status = 'saved'
+         AND (o.deadline_at IS NULL OR o.deadline_at > NOW())
+       ORDER BY o.deadline_at ASC NULLS LAST, sr.send_at ASC
+       FOR UPDATE OF sr SKIP LOCKED`
+    );
+    const byUser = /* @__PURE__ */ new Map();
+    for (const row of dueRes.rows) {
+      const list = byUser.get(row.user_id) || [];
+      list.push(row);
+      byUser.set(row.user_id, list);
+    }
+    for (const [userId, userRows] of byUser.entries()) {
+      const tz = resolveValidTimezone(userRows[0].timezone, "Africa/Lagos");
+      const localToday = DateTime3.now().setZone(tz).toISODate() || DateTime3.utc().toISODate();
+      const alreadyToday = await client.query(
+        "SELECT 1 FROM reminder_daily_sends WHERE user_id = $1 AND local_date = $2",
+        [userId, localToday]
+      );
+      if (alreadyToday.rows.length > 0) {
+        continue;
+      }
+      const oppMap = /* @__PURE__ */ new Map();
+      const allRowIds = userRows.map((r) => r.id);
+      for (const r of userRows) {
+        if (!oppMap.has(r.opportunity_id)) {
+          oppMap.set(r.opportunity_id, r);
+        }
+      }
+      const emailItems = Array.from(oppMap.values()).sort((a, b) => {
+        const ta = a.deadline_at ? a.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
+        const tb = b.deadline_at ? b.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
+        return ta - tb;
+      }).map((row) => ({
+        opportunityId: row.opportunity_id,
+        title: row.title,
+        benefits: row.benefits || "",
+        requirements: Array.isArray(row.requirements) ? row.requirements : [],
+        completedRequirements: Array.isArray(row.completed_requirements) ? row.completed_requirements : [],
+        isFirstEmailForOpportunity: Number(row.prior_sent_count || "0") === 0,
+        applicationUrl: row.application_url || "",
+        deadlineAtIso: row.deadline_at ? row.deadline_at.toISOString() : null,
+        actionToken: row.action_token
+      }));
+      const built = buildReminderEmail({
+        firstName: userRows[0].first_name,
+        timezone: tz,
+        items: emailItems,
+        appBaseUrl,
+        unsubscribeToken: userRows[0].unsubscribe_token
+      });
+      const sendResult = await sendEmailViaGmail({
+        to: userRows[0].email,
+        subject: built.subject,
+        html: built.html,
+        text: built.text
+      });
+      const distinctOppIds = Array.from(oppMap.keys());
+      const distinctTitles = Array.from(oppMap.values()).map((r) => r.title);
+      const attemptId = `att_${Date.now()}_${generateToken().slice(0, 8)}`;
+      if (!sendResult.ok) {
+        failures.push({ userId, error: sendResult.message });
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET failed_at = NOW(), last_error = $1, updated_at = NOW()
+           WHERE id = ANY($2::text[])`,
+          [sendResult.message.slice(0, 1e3), allRowIds]
+        );
+        await client.query(
+          `INSERT INTO reminder_attempts
+            (id, user_id, recipient_email, opportunity_ids, reminder_ids, opportunity_titles, status, error, attempted_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, 'failed', $7, NOW())`,
+          [
+            attemptId,
+            userId,
+            userRows[0].email.slice(0, 200),
+            JSON.stringify(distinctOppIds),
+            JSON.stringify(allRowIds),
+            JSON.stringify(distinctTitles),
+            sendResult.message.slice(0, 1e3)
+          ]
+        );
+        if (sendResult.isAuthError) {
+          await client.query("COMMIT");
+          return {
+            status: 502,
+            payload: {
+              ok: false,
+              message: sendResult.message,
+              emailsSent,
+              remindersMarkedSent,
+              failures
+            }
+          };
+        }
+        continue;
+      }
+      await client.query(
+        `INSERT INTO reminder_daily_sends (user_id, local_date, sent_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (user_id, local_date) DO NOTHING`,
+        [userId, localToday]
+      );
+      await client.query(
+        `UPDATE scheduled_reminders
+         SET sent_at = NOW(), failed_at = NULL, last_error = NULL, updated_at = NOW()
+         WHERE id = ANY($1::text[])`,
+        [allRowIds]
+      );
+      await client.query(
+        `INSERT INTO reminder_attempts
+          (id, user_id, recipient_email, opportunity_ids, reminder_ids, opportunity_titles, status, error, attempted_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, 'sent', NULL, NOW())`,
+        [
+          attemptId,
+          userId,
+          userRows[0].email.slice(0, 200),
+          JSON.stringify(distinctOppIds),
+          JSON.stringify(allRowIds),
+          JSON.stringify(distinctTitles)
+        ]
+      );
+      emailsSent += 1;
+      remindersMarkedSent += allRowIds.length;
+    }
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        emailsSent,
+        remindersMarkedSent,
+        failures
+      }
+    };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    const msg = describeRemindersDbError(err);
+    return { status: 503, payload: { ok: false, message: msg } };
+  } finally {
+    client?.release();
+  }
+}
+async function isUserAdminInFirestore(idToken, uid) {
+  if (!idToken || !uid) return false;
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.projectId || !cfg.firestoreDatabaseId) return false;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${idToken}`
+      }
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return data.fields?.is_admin?.booleanValue === true;
+  } catch {
+    return false;
+  }
+}
+function validateTestReminderAccess(params) {
+  if (!params.isAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Only admin accounts can send test reminders."
+    };
+  }
+  const ownEmail = (params.userEmail || "").trim();
+  if (!isValidRecipientEmail(ownEmail)) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Your signed-in account does not have a valid email address."
+    };
+  }
+  const requested = (params.requestedToEmail || "").trim();
+  if (requested && requested.toLowerCase() !== ownEmail.toLowerCase()) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Test reminders can only be sent to your own signed-in email address."
+    };
+  }
+  return { ok: true, recipientEmail: ownEmail };
+}
+async function handleSendTestReminder(user, body, requestOrigin, idToken) {
+  const isAdmin = await isUserAdminInFirestore(idToken, user.uid);
+  const access = validateTestReminderAccess({
+    isAdmin,
+    userEmail: user.email,
+    requestedToEmail: body.toEmail
+  });
+  if (!access.ok) {
+    return {
+      status: access.status,
+      payload: {
+        ok: false,
+        message: access.message
+      }
+    };
+  }
+  if (!getGmailSmtpConfig()) {
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: getMissingGmailConfigMessage()
+      }
+    };
+  }
+  const recipientEmail = access.recipientEmail;
+  if (isTestEmailRateLimited(user.uid)) {
+    return {
+      status: 429,
+      payload: {
+        ok: false,
+        message: "Too many test emails sent. Wait a minute and try again."
+      }
+    };
+  }
+  const oppId = (body.opportunityId || body.opportunity?.id || "").trim();
+  if (!oppId) {
+    return { status: 400, payload: { ok: false, message: "Missing opportunityId." } };
+  }
+  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
+  const sendWithoutDb = async (opportunity) => {
+    const tz = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
+    const firstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || user.email?.split("@")[0] || "Friend").trim();
+    const built = buildReminderEmail({
+      firstName,
+      timezone: tz,
+      items: [
+        {
+          opportunityId: opportunity.id || oppId,
+          title: opportunity.title,
+          benefits: opportunity.benefits || "",
+          requirements: Array.isArray(opportunity.requirements) ? opportunity.requirements : [],
+          completedRequirements: Array.isArray(opportunity.completedRequirements) ? opportunity.completedRequirements : [],
+          isFirstEmailForOpportunity: true,
+          applicationUrl: opportunity.applicationUrl || "",
+          deadlineAtIso: opportunity.deadlineAt || null,
+          actionToken: generateToken()
+        }
+      ],
+      appBaseUrl,
+      unsubscribeToken: generateToken()
+    });
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
+      subject: built.subject,
+      html: built.html,
+      text: built.text
+    });
+    if (!sendResult.ok) {
+      return {
+        status: sendResult.status,
+        payload: {
+          ok: false,
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message
+        }
+      };
+    }
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        sentTo: recipientEmail,
+        subject: built.subject
+      }
+    };
+  };
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
+    }
+    return {
+      status: 503,
+      payload: {
+        ok: false,
+        message: configError || "Reminders database is not connected yet \u2014 add REMINDERS_DATABASE_URL in Secrets."
+      }
+    };
+  }
+  let dbReachable = true;
+  if (body.opportunity) {
+    const syncRes = await handleSyncReminders(user, {
+      action: "sync_opportunity",
+      user: body.user,
+      opportunity: body.opportunity
+    });
+    if (syncRes.payload.ok === false && syncRes.payload.dbReachable === false) {
+      dbReachable = false;
+    }
+  }
+  if (!dbReachable && body.opportunity) {
+    return sendWithoutDb(body.opportunity);
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const userRowRes = await client.query(
+      "SELECT email, first_name, timezone, unsubscribe_token FROM reminder_users WHERE user_id = $1",
+      [user.uid]
+    );
+    const oppRowRes = await client.query(
+      "SELECT opportunity_id, title, benefits, requirements, completed_requirements, application_url, deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
+      [oppId, user.uid]
+    );
+    if (userRowRes.rows.length === 0 || oppRowRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      if (body.opportunity) {
+        return sendWithoutDb(body.opportunity);
+      }
+      return { status: 404, payload: { ok: false, message: "Opportunity not found for reminder." } };
+    }
+    const userRow = userRowRes.rows[0];
+    const oppRow = oppRowRes.rows[0];
+    const nextRemRes = await client.query(
+      `SELECT id, kind, action_token
+       FROM scheduled_reminders
+       WHERE opportunity_id = $1
+         AND user_id = $2
+         AND sent_at IS NULL
+         AND cancelled_at IS NULL
+       ORDER BY send_at ASC
+       LIMIT 1
+       FOR UPDATE`,
+      [oppId, user.uid]
+    );
+    const priorRes = await client.query(
+      "SELECT COUNT(*)::text AS count FROM scheduled_reminders WHERE opportunity_id = $1 AND sent_at IS NOT NULL",
+      [oppId]
+    );
+    const isFirst = Number(priorRes.rows[0]?.count || "0") === 0;
+    let actionToken = nextRemRes.rows[0]?.action_token;
+    let targetReminderId = nextRemRes.rows[0]?.id || null;
+    if (!actionToken) {
+      actionToken = generateToken();
+      const adhocId = `${oppId}_test_${Date.now()}`;
+      await client.query(
+        `INSERT INTO scheduled_reminders
+          (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
+         VALUES ($1, $2, $3, 'day_of', NOW(), $4, NULL, NULL, $5)`,
+        [
+          adhocId,
+          user.uid,
+          oppId,
+          DateTime3.now().setZone(resolveValidTimezone(userRow.timezone)).toISODate() || "2026-12-16",
+          actionToken
+        ]
+      );
+      targetReminderId = adhocId;
+    }
+    const built = buildReminderEmail({
+      firstName: userRow.first_name,
+      timezone: userRow.timezone,
+      items: [
+        {
+          opportunityId: oppRow.opportunity_id,
+          title: oppRow.title,
+          benefits: oppRow.benefits || "",
+          requirements: Array.isArray(oppRow.requirements) ? oppRow.requirements : [],
+          completedRequirements: Array.isArray(oppRow.completed_requirements) ? oppRow.completed_requirements : [],
+          isFirstEmailForOpportunity: isFirst,
+          applicationUrl: oppRow.application_url || "",
+          deadlineAtIso: oppRow.deadline_at ? oppRow.deadline_at.toISOString() : null,
+          actionToken
+        }
+      ],
+      appBaseUrl,
+      unsubscribeToken: userRow.unsubscribe_token
+    });
+    const sendResult = await sendEmailViaGmail({
+      to: recipientEmail,
+      subject: built.subject,
+      html: built.html,
+      text: built.text
+    });
+    if (!sendResult.ok) {
+      await client.query("ROLLBACK");
+      return {
+        status: sendResult.status,
+        payload: {
+          ok: false,
+          isAuthError: sendResult.isAuthError,
+          message: sendResult.message
+        }
+      };
+    }
+    if (targetReminderId && recipientEmail.toLowerCase() === userRow.email.toLowerCase()) {
+      await client.query(
+        "UPDATE scheduled_reminders SET sent_at = NOW(), updated_at = NOW() WHERE id = $1",
+        [targetReminderId]
+      );
+    }
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        sentTo: recipientEmail,
+        subject: built.subject
+      }
+    };
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    if (body.opportunity) {
+      return sendWithoutDb(body.opportunity);
+    }
+    const msg = describeRemindersDbError(err);
+    return { status: 503, payload: { ok: false, message: msg } };
+  } finally {
+    client?.release();
+  }
+}
+async function handleAppliedByToken(token, requestOrigin) {
+  const appUrl = resolveAppBaseUrl(requestOrigin);
+  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
+    return {
+      status: 400,
+      html: buildActionPageHtml({
+        title: "Invalid link",
+        message: "This reminder link is invalid or incomplete.",
+        appUrl
+      })
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Reminders unavailable",
+        message: configError || "The reminders database is not connected yet.",
+        appUrl
+      })
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT sr.opportunity_id, sr.user_id, o.title
+       FROM scheduled_reminders sr
+       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
+       WHERE sr.action_token = $1
+       LIMIT 1`,
+      [token]
+    );
+    if (found.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return {
+        status: 404,
+        html: buildActionPageHtml({
+          title: "Link expired",
+          message: "We could not find that reminder anymore \u2014 it may have already been removed.",
+          appUrl
+        })
+      };
+    }
+    const { opportunity_id, user_id, title } = found.rows[0];
+    await client.query(
+      `UPDATE reminder_opportunities
+       SET status = 'applied', updated_at = NOW()
+       WHERE opportunity_id = $1 AND user_id = $2`,
+      [opportunity_id, user_id]
+    );
+    await client.query(
+      `UPDATE scheduled_reminders
+       SET cancelled_at = NOW(), updated_at = NOW()
+       WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
+      [opportunity_id, user_id]
+    );
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      html: buildActionPageHtml({
+        title: "Marked as applied!",
+        message: `Nice work. We stopped all remaining reminders for "${title}".`,
+        appUrl
+      })
+    };
+  } catch {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Something went wrong",
+        message: "Could not update your reminder right now. Please try again in the app.",
+        appUrl
+      })
+    };
+  } finally {
+    client?.release();
+  }
+}
+async function handleUnsubscribeByToken(token, requestOrigin) {
+  const appUrl = resolveAppBaseUrl(requestOrigin);
+  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
+    return {
+      status: 400,
+      html: buildActionPageHtml({
+        title: "Invalid unsubscribe link",
+        message: "This unsubscribe link is invalid or incomplete.",
+        appUrl
+      })
+    };
+  }
+  const { pool: pool2, error: configError } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Reminders unavailable",
+        message: configError || "The reminders database is not connected yet.",
+        appUrl
+      })
+    };
+  }
+  let client = null;
+  try {
+    await ensureRemindersSchema(pool2);
+    client = await pool2.connect();
+    await client.query("BEGIN");
+    const res = await client.query(
+      `UPDATE reminder_users
+       SET reminders_enabled = FALSE, updated_at = NOW()
+       WHERE unsubscribe_token = $1
+       RETURNING user_id`,
+      [token]
+    );
+    if (res.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return {
+        status: 404,
+        html: buildActionPageHtml({
+          title: "Link not found",
+          message: "We could not find an account matching this unsubscribe link.",
+          appUrl
+        })
+      };
+    }
+    await client.query(
+      `UPDATE scheduled_reminders
+       SET cancelled_at = NOW(), updated_at = NOW()
+       WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
+      [res.rows[0].user_id]
+    );
+    await client.query("COMMIT");
+    return {
+      status: 200,
+      html: buildActionPageHtml({
+        title: "Unsubscribed from reminders",
+        message: "We turned off email reminders and cancelled all upcoming ones. You can turn them back on anytime in your Profile.",
+        appUrl
+      })
+    };
+  } catch {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+    }
+    return {
+      status: 503,
+      html: buildActionPageHtml({
+        title: "Something went wrong",
+        message: "Could not update your reminder settings right now. Try again in your Profile.",
+        appUrl
+      })
+    };
+  } finally {
+    client?.release();
+  }
+}
+
+// server/adminService.ts
+async function requireAdminUser(authHeader) {
+  const token = extractBearerToken(authHeader);
+  const user = token ? await verifyFirebaseUser(token) : null;
+  if (!token || !user) {
+    return { ok: false, status: 401, message: "Sign in required." };
+  }
+  const isAdmin = await isUserAdminInFirestore(token, user.uid);
+  if (!isAdmin) {
+    return { ok: false, status: 403, message: "Admin access required." };
+  }
+  return { ok: true, user, idToken: token };
+}
+function validateFeedbackPatchBody(feedbackId, body) {
+  const trimmedId = (feedbackId || "").trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(trimmedId)) {
+    return { ok: false, status: 400, message: "Invalid feedback ID." };
+  }
+  if (!body || typeof body !== "object") {
+    return { ok: false, status: 400, message: "Invalid request body." };
+  }
+  const raw = body;
+  if (raw.status !== "new" && raw.status !== "in_progress" && raw.status !== "resolved") {
+    return {
+      ok: false,
+      status: 400,
+      message: "Status must be new, in_progress, or resolved."
+    };
+  }
+  let adminNote = null;
+  if (raw.adminNote !== void 0 && raw.adminNote !== null) {
+    if (typeof raw.adminNote !== "string") {
+      return { ok: false, status: 400, message: "adminNote must be text." };
+    }
+    const trimmed = raw.adminNote.trim();
+    if (trimmed.length > 2e3) {
+      return { ok: false, status: 400, message: "Admin note must be 2000 characters or fewer." };
+    }
+    adminNote = trimmed || null;
+  }
+  return {
+    ok: true,
+    feedbackId: trimmedId,
+    status: raw.status,
+    adminNote
+  };
+}
+async function fetchLast7DaysReminders() {
+  if (!isRemindersDbConfigured()) {
+    return {
+      dbConfigured: false,
+      dbReachable: false,
+      counts: { scheduled: 0, sent: 0, failed: 0, cancelled: 0 },
+      items: []
+    };
+  }
+  const { pool: pool2 } = getRemindersPoolResult();
+  if (!pool2) {
+    return {
+      dbConfigured: true,
+      dbReachable: false,
+      counts: { scheduled: 0, sent: 0, failed: 0, cancelled: 0 },
+      items: []
+    };
+  }
+  try {
+    await ensureRemindersSchema(pool2);
+    const [attemptsRes, scheduledRes] = await Promise.all([
+      pool2.query(
+        `SELECT id, user_id, recipient_email, opportunity_ids, reminder_ids, opportunity_titles, status, error, attempted_at
+         FROM reminder_attempts
+         WHERE attempted_at >= NOW() - INTERVAL '7 days'
+         ORDER BY attempted_at DESC
+         LIMIT 250`
+      ),
+      pool2.query(
+        `SELECT
+           sr.id,
+           sr.user_id,
+           u.email AS user_email,
+           sr.opportunity_id,
+           o.title AS opportunity_title,
+           sr.kind,
+           sr.send_at,
+           sr.sent_at,
+           sr.cancelled_at,
+           sr.failed_at,
+           sr.last_error,
+           sr.created_at
+         FROM scheduled_reminders sr
+         LEFT JOIN reminder_users u ON u.user_id = sr.user_id
+         LEFT JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
+         WHERE sr.sent_at >= NOW() - INTERVAL '7 days'
+            OR sr.failed_at >= NOW() - INTERVAL '7 days'
+            OR sr.cancelled_at >= NOW() - INTERVAL '7 days'
+            OR (
+              sr.sent_at IS NULL
+              AND sr.cancelled_at IS NULL
+              AND sr.failed_at IS NULL
+              AND (
+                sr.created_at >= NOW() - INTERVAL '7 days'
+                OR (sr.send_at >= NOW() - INTERVAL '7 days' AND sr.send_at <= NOW() + INTERVAL '7 days')
+              )
+            )
+         ORDER BY COALESCE(sr.failed_at, sr.sent_at, sr.cancelled_at, sr.send_at) DESC
+         LIMIT 250`
+      )
+    ]);
+    const items = [];
+    const coveredAttemptReminderIds = /* @__PURE__ */ new Set();
+    for (const att of attemptsRes.rows) {
+      const remIds = Array.isArray(att.reminder_ids) ? att.reminder_ids.map((x) => String(x)) : [];
+      for (const rid of remIds) {
+        coveredAttemptReminderIds.add(`${att.status}:${rid}`);
+      }
+      const oppIds = Array.isArray(att.opportunity_ids) ? att.opportunity_ids.map((x) => String(x)) : [];
+      const oppTitles = Array.isArray(att.opportunity_titles) ? att.opportunity_titles.map((x) => String(x)) : [];
+      const status = att.status === "failed" ? "failed" : "sent";
+      const ts = att.attempted_at.toISOString();
+      items.push({
+        id: att.id,
+        userId: att.user_id,
+        userEmail: att.recipient_email || "",
+        opportunityId: oppIds[0] || "",
+        opportunityTitle: oppTitles.length > 0 ? oppTitles.join(", ") : "Opportunity reminder",
+        kind: remIds.length > 1 ? `${remIds.length} opportunities` : "email",
+        status,
+        scheduledAt: ts,
+        timestamp: ts,
+        error: att.error || null
+      });
+    }
+    for (const row of scheduledRes.rows) {
+      const sendAtIso = row.send_at.toISOString();
+      if (row.sent_at) {
+        if (coveredAttemptReminderIds.has(`sent:${row.id}`)) continue;
+        items.push({
+          id: row.id,
+          userId: row.user_id,
+          userEmail: row.user_email || "",
+          opportunityId: row.opportunity_id,
+          opportunityTitle: row.opportunity_title || row.opportunity_id,
+          kind: row.kind,
+          status: "sent",
+          scheduledAt: sendAtIso,
+          timestamp: row.sent_at.toISOString(),
+          error: null
+        });
+      } else if (row.failed_at) {
+        if (coveredAttemptReminderIds.has(`failed:${row.id}`)) continue;
+        items.push({
+          id: row.id,
+          userId: row.user_id,
+          userEmail: row.user_email || "",
+          opportunityId: row.opportunity_id,
+          opportunityTitle: row.opportunity_title || row.opportunity_id,
+          kind: row.kind,
+          status: "failed",
+          scheduledAt: sendAtIso,
+          timestamp: row.failed_at.toISOString(),
+          error: row.last_error || "Delivery failed"
+        });
+      } else if (row.cancelled_at) {
+        items.push({
+          id: row.id,
+          userId: row.user_id,
+          userEmail: row.user_email || "",
+          opportunityId: row.opportunity_id,
+          opportunityTitle: row.opportunity_title || row.opportunity_id,
+          kind: row.kind,
+          status: "cancelled",
+          scheduledAt: sendAtIso,
+          timestamp: row.cancelled_at.toISOString(),
+          error: null
+        });
+      } else {
+        items.push({
+          id: row.id,
+          userId: row.user_id,
+          userEmail: row.user_email || "",
+          opportunityId: row.opportunity_id,
+          opportunityTitle: row.opportunity_title || row.opportunity_id,
+          kind: row.kind,
+          status: "scheduled",
+          scheduledAt: sendAtIso,
+          timestamp: sendAtIso,
+          error: null
+        });
+      }
+    }
+    items.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    return {
+      dbConfigured: true,
+      dbReachable: true,
+      counts: filterAndSortReminders(items),
+      items: items.slice(0, 250)
+    };
+  } catch (err) {
+    console.warn("[admin/reminders] Query failed:", describeRemindersDbError(err));
+    return {
+      dbConfigured: true,
+      dbReachable: false,
+      counts: { scheduled: 0, sent: 0, failed: 0, cancelled: 0 },
+      items: []
+    };
+  }
+}
+async function handleGetAdminDashboard(authHeader, timezone) {
+  const authResult = await requireAdminUser(authHeader);
+  if (!authResult.ok) {
+    return {
+      status: authResult.status,
+      payload: { ok: false, message: authResult.message }
+    };
+  }
+  try {
+    const [users, opportunities, extractionLogs, feedback, reminders] = await Promise.all([
+      listFirestoreCollection("users", authResult.idToken),
+      listFirestoreCollection("opportunities", authResult.idToken),
+      listFirestoreCollection("extractionLogs", authResult.idToken),
+      listFirestoreCollection("feedback", authResult.idToken),
+      fetchLast7DaysReminders()
+    ]);
+    const data = computeAdminDashboardData({
+      users,
+      opportunities,
+      extractionLogs,
+      feedback,
+      reminders,
+      timezone
+    });
+    return {
+      status: 200,
+      payload: { ok: true, data }
+    };
+  } catch (err) {
+    const status = typeof err?.status === "number" ? err.status : 500;
+    const message = err instanceof Error ? err.message : "Could not load admin dashboard metrics.";
+    return {
+      status: status === 403 ? 403 : 500,
+      payload: { ok: false, message }
+    };
+  }
+}
+async function handlePatchAdminFeedback(authHeader, feedbackId, body) {
+  const authResult = await requireAdminUser(authHeader);
+  if (!authResult.ok) {
+    return {
+      status: authResult.status,
+      payload: { ok: false, message: authResult.message }
+    };
+  }
+  const parsed = validateFeedbackPatchBody(feedbackId, body);
+  if (!parsed.ok) {
+    return {
+      status: parsed.status,
+      payload: { ok: false, message: parsed.message }
+    };
+  }
+  const updated = await updateFeedbackDocViaRest({
+    idToken: authResult.idToken,
+    feedbackId: parsed.feedbackId,
+    status: parsed.status,
+    adminNote: parsed.adminNote
+  });
+  if (!updated.ok) {
+    return {
+      status: updated.status,
+      payload: { ok: false, message: updated.message }
+    };
+  }
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      feedbackId: parsed.feedbackId,
+      status: parsed.status,
+      adminNote: parsed.adminNote
+    }
+  };
+}
+
+// server/extract.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { GoogleGenAI, Type } from "@google/genai";
+import { DateTime as DateTime4 } from "luxon";
 
 // server/extractErrors.ts
 function classifyExtractionError(err) {
@@ -1310,6 +3387,12 @@ async function writeExtractionLogViaRest(params) {
     rawResponse: { stringValue: params.rawResponse.slice(0, 19e3) },
     error: params.error ? { stringValue: params.error.slice(0, 1900) } : { nullValue: null }
   };
+  if (typeof params.rawInput === "string") {
+    fields.rawInput = { stringValue: params.rawInput.slice(0, 14500) };
+  }
+  if (typeof params.durationMs === "number" && Number.isFinite(params.durationMs) && params.durationMs >= 0) {
+    fields.durationMs = { integerValue: String(Math.min(6e5, Math.round(params.durationMs))) };
+  }
   try {
     const res = await fetch(url, {
       method: "POST",
@@ -1340,9 +3423,10 @@ async function writeExtractionLogViaRest(params) {
   }
 }
 async function handleExtractRequest(body, authHeader) {
+  const startedAt = Date.now();
   const inputType = body.inputType === "link" || body.inputType === "screenshot" ? body.inputType : "text";
   const userTimezone = resolveValidTimezone(body.userTimezone, "Africa/Lagos");
-  const todayDate = body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate) ? body.todayDate : DateTime2.now().setZone(userTimezone).toISODate() || "2026-12-14";
+  const todayDate = body.todayDate && /^\d{4}-\d{2}-\d{2}$/.test(body.todayDate) ? body.todayDate : DateTime4.now().setZone(userTimezone).toISODate() || "2026-12-14";
   const bearerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
   const verifiedUid = bearerToken ? await verifyFirebaseUserId(bearerToken) : null;
   const preferredProvider = resolvePreferredProviderForInput(inputType, process.env.AI_PROVIDER);
@@ -1355,6 +3439,7 @@ async function handleExtractRequest(body, authHeader) {
   const initialLogModel = formatExtractionLogModel(initialProvider, initialModel);
   let textContent = (body.text || "").trim();
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+  const rawInputSummary = inputType === "link" ? (body.url || "").trim().slice(0, 14500) : inputType === "screenshot" ? `Screenshots (${images.length} image${images.length === 1 ? "" : "s"})` : (body.text || "").trim().slice(0, 14500);
   let linkFetchMeta = null;
   if (inputType === "link") {
     const urlStr = (body.url || "").trim();
@@ -1382,6 +3467,7 @@ async function handleExtractRequest(body, authHeader) {
       readerLength: fetched.readerLength
     });
     if (!fetched.ok || !fetched.text) {
+      const durationMs2 = Math.max(0, Date.now() - startedAt);
       if (bearerToken && verifiedUid) {
         await writeExtractionLogViaRest({
           idToken: bearerToken,
@@ -1389,6 +3475,8 @@ async function handleExtractRequest(body, authHeader) {
           inputType,
           model: `${initialLogModel}|${linkFetchMeta}`.slice(0, 100),
           rawResponse: "",
+          rawInput: rawInputSummary,
+          durationMs: durationMs2,
           error: fetched.error || "Link fetch failed or too short."
         });
       }
@@ -1400,7 +3488,8 @@ async function handleExtractRequest(body, authHeader) {
           message: "We couldn't read enough text from that link. Please copy the post and paste it in the Text tab.",
           provider: initialProvider,
           model: initialLogModel,
-          rawResponse: ""
+          rawResponse: "",
+          durationMs: durationMs2
         }
       };
     }
@@ -1445,6 +3534,7 @@ ${fetched.text}`;
         ok: false,
         status: 413
       });
+      const durationMs2 = Math.max(0, Date.now() - startedAt);
       let loggedByServer2 = false;
       if (bearerToken && verifiedUid) {
         loggedByServer2 = await writeExtractionLogViaRest({
@@ -1453,6 +3543,8 @@ ${fetched.text}`;
           inputType,
           model: initialLogModel,
           rawResponse: "",
+          rawInput: rawInputSummary,
+          durationMs: durationMs2,
           error: errMsg
         });
       }
@@ -1464,6 +3556,7 @@ ${fetched.text}`;
           error: errMsg,
           provider: initialProvider,
           model: initialLogModel,
+          durationMs: durationMs2,
           loggedByServer: loggedByServer2
         }
       };
@@ -1471,6 +3564,7 @@ ${fetched.text}`;
   }
   if (preferredProvider === "groq" && !groqApiKey && !geminiApiKey) {
     const errMsg = "GROQ_API_KEY is not configured on the server.";
+    const durationMs2 = Math.max(0, Date.now() - startedAt);
     logExtractionEvent({
       event: "missing_key",
       inputType,
@@ -1488,6 +3582,8 @@ ${fetched.text}`;
         inputType,
         model: formatExtractionLogModel("groq", groqModel),
         rawResponse: "",
+        rawInput: rawInputSummary,
+        durationMs: durationMs2,
         error: errMsg
       });
     }
@@ -1499,12 +3595,14 @@ ${fetched.text}`;
         error: errMsg,
         provider: "groq",
         model: formatExtractionLogModel("groq", groqModel),
+        durationMs: durationMs2,
         loggedByServer: loggedByServer2
       }
     };
   }
   if (preferredProvider === "gemini" && !geminiApiKey) {
     const errMsg = inputType === "screenshot" ? "GEMINI_API_KEY is not configured on the server (required for screenshot reading)." : "GEMINI_API_KEY is not configured on the server.";
+    const durationMs2 = Math.max(0, Date.now() - startedAt);
     logExtractionEvent({
       event: "missing_key",
       inputType,
@@ -1522,6 +3620,8 @@ ${fetched.text}`;
         inputType,
         model: formatExtractionLogModel("gemini", GEMINI_MODEL),
         rawResponse: "",
+        rawInput: rawInputSummary,
+        durationMs: durationMs2,
         error: errMsg
       });
     }
@@ -1533,6 +3633,7 @@ ${fetched.text}`;
         error: errMsg,
         provider: "gemini",
         model: formatExtractionLogModel("gemini", GEMINI_MODEL),
+        durationMs: durationMs2,
         loggedByServer: loggedByServer2
       }
     };
@@ -1693,6 +3794,7 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
         1900
       )
     } : classifyExtractionError(result.error);
+    const durationMs2 = Math.max(0, Date.now() - startedAt);
     let loggedByServer2 = false;
     if (bearerToken && verifiedUid) {
       loggedByServer2 = await writeExtractionLogViaRest({
@@ -1701,6 +3803,8 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
         inputType,
         model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
         rawResponse: result.rawResponse,
+        rawInput: rawInputSummary,
+        durationMs: durationMs2,
         error: classified.logError
       });
     }
@@ -1713,6 +3817,7 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
         provider: result.provider,
         model: logModel,
         rawResponse: result.rawResponse.slice(0, 19e3),
+        durationMs: durationMs2,
         loggedByServer: loggedByServer2
       }
     };
@@ -1776,6 +3881,7 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
     applicationUrl: parsed.applicationUrl || (inputType === "link" && body.url ? body.url.trim() : null),
     missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : []
   };
+  const durationMs = Math.max(0, Date.now() - startedAt);
   let loggedByServer = false;
   if (bearerToken && verifiedUid) {
     loggedByServer = await writeExtractionLogViaRest({
@@ -1784,6 +3890,8 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
       inputType,
       model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
       rawResponse,
+      rawInput: rawInputSummary,
+      durationMs,
       error: null
     });
   }
@@ -1798,1359 +3906,10 @@ IMPORTANT: Return ONLY a raw valid JSON object with no markdown fences, no comme
       provider: result.provider,
       model: logModel,
       rawResponse: rawResponse.slice(0, 19e3),
+      durationMs,
       loggedByServer
     }
   };
-}
-
-// server/remindersService.ts
-import crypto from "node:crypto";
-import { DateTime as DateTime3 } from "luxon";
-
-// server/emailTemplate.ts
-function escapeHtml(raw) {
-  return String(raw).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function sanitizeHttpUrl(raw) {
-  if (!raw || !raw.trim()) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-function selectRequirementsForEmail(requirements, completedRequirements, isFirstEmail) {
-  const cleaned = requirements.map((r) => r.trim()).filter(Boolean);
-  if (isFirstEmail) {
-    return cleaned;
-  }
-  const doneSet = new Set(completedRequirements.map((r) => r.trim()));
-  return cleaned.filter((r) => !doneSet.has(r));
-}
-function buildReminderEmail(params) {
-  const firstName = (params.firstName || "Friend").trim() || "Friend";
-  const tz = resolveValidTimezone(params.timezone, "Africa/Lagos");
-  const baseUrl = params.appBaseUrl.replace(/\/+$/, "");
-  const soonest = params.items[0];
-  const timeLeft = formatTimeLeftForSubject(soonest.deadlineAtIso, tz, params.nowIso);
-  const subject = params.items.length === 1 ? `${firstName}, ${soonest.title} closes in ${timeLeft}` : `${firstName}, ${soonest.title} closes in ${timeLeft} (+${params.items.length - 1} more)`;
-  const unsubscribeUrl = `${baseUrl}/api/unsubscribe?token=${encodeURIComponent(params.unsubscribeToken)}`;
-  const cardsHtml = params.items.map((item) => {
-    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
-    const benefitLine = item.benefits.trim() || "See the official post for full benefits.";
-    const checklist = selectRequirementsForEmail(
-      item.requirements,
-      item.completedRequirements,
-      item.isFirstEmailForOpportunity
-    );
-    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
-    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
-    let checklistHtml = "";
-    if (item.requirements.length > 0) {
-      const heading = item.isFirstEmailForOpportunity ? "What you need" : "Still left on your checklist";
-      if (checklist.length > 0) {
-        const rows = checklist.map((req) => `<li style="margin:4px 0;color:#4e5a6a;">${escapeHtml(req)}</li>`).join("");
-        checklistHtml = `
-            <p style="margin:14px 0 6px 0;font-weight:700;color:#17253a;">${escapeHtml(heading)}</p>
-            <ul style="margin:0 0 14px 18px;padding:0;">${rows}</ul>
-          `;
-      } else {
-        checklistHtml = `
-            <p style="margin:14px 0;color:#2b6e26;font-weight:700;">All checklist items ticked off \u2014 ready to submit!</p>
-          `;
-      }
-    }
-    return `
-        <div style="background:#eef3f8;border:1px solid #c9d3de;border-radius:16px;padding:18px;margin-bottom:16px;">
-          <h2 style="margin:0 0 6px 0;font-size:20px;line-height:1.3;color:#17253a;">${escapeHtml(item.title)}</h2>
-          <p style="margin:0 0 10px 0;font-size:15px;font-weight:700;color:#17253a;">Closes: ${escapeHtml(closingExact)}</p>
-          <p style="margin:0 0 12px 0;font-size:15px;line-height:1.5;color:#4e5a6a;"><strong style="color:#17253a;">What you get:</strong> ${escapeHtml(benefitLine)}</p>
-          ${checklistHtml}
-          <div style="margin-top:16px;">
-            <a href="${escapeHtml(applyHref)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:10px;">Open the application</a>
-          </div>
-          <p style="margin:14px 0 0 0;font-size:14px;">
-            <a href="${escapeHtml(appliedHref)}" style="color:#17253a;text-decoration:underline;">I've already applied, stop reminding me</a>
-          </p>
-        </div>
-      `;
-  }).join("");
-  const html = `<!doctype html>
-<html lang="en">
-  <body style="margin:0;padding:0;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
-    <div style="max-width:560px;margin:0 auto;padding:24px 16px;">
-      <p style="margin:0 0 8px 0;font-size:18px;font-weight:700;color:#17253a;">Hi ${escapeHtml(firstName)},</p>
-      <p style="margin:0 0 18px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">Quick nudge from Oya Apply so this deadline does not slip past you.</p>
-      ${cardsHtml}
-      <hr style="border:none;border-top:1px solid #c9d3de;margin:24px 0 14px 0;" />
-      <p style="margin:0;font-size:13px;line-height:1.5;color:#4e5a6a;">
-        You're receiving this because email reminders are turned on in Oya Apply.
-        <a href="${escapeHtml(unsubscribeUrl)}" style="color:#4e5a6a;text-decoration:underline;">Unsubscribe from reminder emails</a>
-      </p>
-    </div>
-  </body>
-</html>`;
-  const textParts = params.items.map((item) => {
-    const closingExact = item.deadlineAtIso ? formatDeadlineFull(item.deadlineAtIso, tz) : "No fixed deadline";
-    const benefitLine = item.benefits.trim() || "See official post for details.";
-    const checklist = selectRequirementsForEmail(
-      item.requirements,
-      item.completedRequirements,
-      item.isFirstEmailForOpportunity
-    );
-    const applyHref = sanitizeHttpUrl(item.applicationUrl) || baseUrl;
-    const appliedHref = `${baseUrl}/api/applied?token=${encodeURIComponent(item.actionToken)}`;
-    const lines = [
-      item.title,
-      `Closes: ${closingExact}`,
-      `What you get: ${benefitLine}`
-    ];
-    if (checklist.length > 0) {
-      lines.push(item.isFirstEmailForOpportunity ? "What you need:" : "Still unticked:");
-      for (const req of checklist) lines.push(`- ${req}`);
-    }
-    lines.push(`Open the application: ${applyHref}`);
-    lines.push(`I've already applied, stop reminding me: ${appliedHref}`);
-    return lines.join("\n");
-  });
-  const text = [
-    `Hi ${firstName},`,
-    "",
-    "Quick nudge from Oya Apply so this deadline does not slip past you.",
-    "",
-    textParts.join("\n\n---\n\n"),
-    "",
-    `Unsubscribe: ${unsubscribeUrl}`
-  ].join("\n");
-  return { subject, html, text };
-}
-function buildActionPageHtml(params) {
-  const safeAppUrl = sanitizeHttpUrl(params.appUrl) || "/";
-  return `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${escapeHtml(params.title)} \u2014 Oya Apply</title>
-  </head>
-  <body style="margin:0;padding:24px;background:#fdfffc;color:#17253a;font-family:system-ui,-apple-system,sans-serif;">
-    <main style="max-width:460px;margin:48px auto;background:#eef3f8;border:1px solid #c9d3de;border-radius:20px;padding:24px;">
-      <h1 style="margin:0 0 12px 0;font-size:26px;line-height:1.25;color:#17253a;">${escapeHtml(params.title)}</h1>
-      <p style="margin:0 0 22px 0;font-size:16px;line-height:1.5;color:#4e5a6a;">${escapeHtml(params.message)}</p>
-      <a href="${escapeHtml(safeAppUrl)}" style="display:inline-block;background:#246eb9;color:#fdfffc;text-decoration:none;font-weight:700;font-size:16px;padding:12px 20px;border-radius:12px;">Back to Oya Apply</a>
-    </main>
-  </body>
-</html>`;
-}
-
-// server/mailer.ts
-import nodemailer from "nodemailer";
-var cachedTransport = null;
-var cachedTransportKey = null;
-function getGmailSmtpConfig(env = process.env) {
-  const user = (env.GMAIL_USER || "").trim();
-  const appPassword = (env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
-  if (!user || !appPassword) return null;
-  return {
-    user,
-    appPassword,
-    from: `Oya Apply <${user}>`
-  };
-}
-function getMissingGmailConfigMessage(env = process.env) {
-  const missing = [];
-  if (!(env.GMAIL_USER || "").trim()) missing.push("GMAIL_USER");
-  if (!(env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "")) missing.push("GMAIL_APP_PASSWORD");
-  if (missing.length === 0) return "";
-  return `Gmail email sending is not set up yet \u2014 add ${missing.join(" and ")} in Secrets.`;
-}
-function isValidRecipientEmail(email) {
-  const trimmed = email.trim();
-  if (!trimmed || trimmed.length > 200) return false;
-  if (/[\r\n]/.test(trimmed)) return false;
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
-}
-function describeGmailSmtpError(err) {
-  const anyErr = err && typeof err === "object" ? err : {};
-  const code = String(anyErr.code || "").toUpperCase();
-  const responseCode = Number(anyErr.responseCode || 0);
-  const rawText = [anyErr.response, anyErr.message].filter(Boolean).join(" ");
-  const lower = rawText.toLowerCase();
-  if (code === "EAUTH" || responseCode === 535 || responseCode === 534 || lower.includes("invalid login") || lower.includes("username and password not accepted") || lower.includes("badcredentials") || lower.includes("application-specific password") || lower.includes("authentication failed")) {
-    return {
-      status: 502,
-      isAuthError: true,
-      message: "Gmail rejected the login. Check that GMAIL_USER is the full Gmail address and GMAIL_APP_PASSWORD is a 16-character Google App Password (with 2-Step Verification enabled), not your normal Gmail password."
-    };
-  }
-  if (code === "EENVELOPE" || responseCode === 550 || responseCode === 553 || lower.includes("recipient address rejected")) {
-    return {
-      status: 400,
-      isAuthError: false,
-      message: "Gmail rejected the recipient email address. Double-check the address and try again."
-    };
-  }
-  if (code === "ETIMEDOUT" || code === "ECONNECTION" || code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ESOCKET" || lower.includes("timed out") || lower.includes("connection closed")) {
-    return {
-      status: 502,
-      isAuthError: false,
-      message: "Could not connect to Gmail SMTP (smtp.gmail.com:465). Please try again in a moment."
-    };
-  }
-  return {
-    status: 502,
-    isAuthError: false,
-    message: "Gmail could not send this email right now. Double-check GMAIL_USER and GMAIL_APP_PASSWORD in Secrets."
-  };
-}
-function getGmailTransporter(config) {
-  const key = `${config.user}\0${config.appPassword}`;
-  if (!cachedTransport || cachedTransportKey !== key) {
-    if (cachedTransport) {
-      cachedTransport.close();
-    }
-    cachedTransport = nodemailer.createTransport({
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: {
-        user: config.user,
-        pass: config.appPassword
-      },
-      connectionTimeout: 1e4,
-      greetingTimeout: 1e4,
-      socketTimeout: 15e3
-    });
-    cachedTransportKey = key;
-  }
-  return cachedTransport;
-}
-async function sendEmailViaGmail(params) {
-  const config = getGmailSmtpConfig();
-  if (!config) {
-    return {
-      ok: false,
-      status: 503,
-      isAuthError: false,
-      message: getMissingGmailConfigMessage()
-    };
-  }
-  const recipient = params.to.trim();
-  if (!isValidRecipientEmail(recipient)) {
-    return {
-      ok: false,
-      status: 400,
-      isAuthError: false,
-      message: "Please enter a valid recipient email address."
-    };
-  }
-  const cleanSubject = params.subject.replace(/[\r\n]+/g, " ").trim();
-  const transporter = getGmailTransporter(config);
-  try {
-    const info = await transporter.sendMail({
-      from: config.from,
-      to: recipient,
-      subject: cleanSubject,
-      html: params.html,
-      text: params.text
-    });
-    return { ok: true, messageId: info.messageId };
-  } catch (err) {
-    const described = describeGmailSmtpError(err);
-    return {
-      ok: false,
-      status: described.status,
-      isAuthError: described.isAuthError,
-      message: described.message
-    };
-  }
-}
-
-// server/remindersDb.ts
-import { Pool } from "pg";
-var pool = null;
-var cachedPoolUrl = null;
-var schemaReadyPromise = null;
-function getRemindersDbUrl() {
-  const raw = (process.env.REMINDERS_DATABASE_URL || process.env.DATABASE_URL || "").trim();
-  return raw || null;
-}
-function isRemindersDbConfigured() {
-  return getRemindersDbUrl() !== null;
-}
-function validateRemindersDbUrl(rawUrl) {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    return { valid: false, reason: "REMINDERS_DATABASE_URL is empty." };
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return {
-      valid: false,
-      reason: "REMINDERS_DATABASE_URL is not a valid postgresql:// connection string."
-    };
-  }
-  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
-    return {
-      valid: false,
-      reason: `REMINDERS_DATABASE_URL must start with postgresql:// or postgres:// (found ${parsed.protocol}).`
-    };
-  }
-  if (!parsed.hostname) {
-    return {
-      valid: false,
-      reason: "REMINDERS_DATABASE_URL is missing a database host."
-    };
-  }
-  return { valid: true };
-}
-function describeRemindersDbError(err) {
-  const parts = [];
-  if (err && typeof err === "object") {
-    const anyErr = err;
-    if (anyErr.code) parts.push(String(anyErr.code));
-    if (anyErr.message) parts.push(String(anyErr.message));
-    if (Array.isArray(anyErr.errors)) {
-      for (const inner of anyErr.errors) {
-        if (inner && typeof inner === "object") {
-          const iErr = inner;
-          if (iErr.code) parts.push(String(iErr.code));
-          if (iErr.message) parts.push(String(iErr.message));
-        }
-      }
-    }
-  } else if (err) {
-    parts.push(String(err));
-  }
-  const combined = parts.join(" ");
-  const lower = combined.toLowerCase();
-  if (combined.includes("ETIMEDOUT") || combined.includes("ECONNREFUSED") || combined.includes("ENOTFOUND") || lower.includes("connection timeout") || lower.includes("timed out")) {
-    return "Could not reach your reminders Postgres database (connection timed out). In Supabase, use the Session Pooler URI (aws-0-...pooler.supabase.com) instead of the direct db. host or https:// project URL, or use Neon\u2019s connection string.";
-  }
-  if (combined.includes("password authentication failed") || combined.includes("28P01")) {
-    return "Reminders database rejected the username or password. Double-check REMINDERS_DATABASE_URL in Secrets.";
-  }
-  return parts.find((p) => p.trim().length > 0) || "Could not connect to the reminders database.";
-}
-function getRemindersPoolResult() {
-  const url = getRemindersDbUrl();
-  if (!url) return { pool: null };
-  const validation = validateRemindersDbUrl(url);
-  if (!validation.valid) {
-    return { pool: null, error: validation.reason };
-  }
-  if (!pool || cachedPoolUrl !== url) {
-    if (pool && cachedPoolUrl !== url) {
-      void pool.end().catch(() => {
-      });
-      schemaReadyPromise = null;
-    }
-    cachedPoolUrl = url;
-    const isLocal = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("sslmode=disable");
-    const nextPool = new Pool({
-      connectionString: url,
-      max: 5,
-      connectionTimeoutMillis: 6e3,
-      idleTimeoutMillis: 3e4,
-      ssl: isLocal ? false : { rejectUnauthorized: false }
-    });
-    nextPool.on("error", (err) => {
-      console.error("[reminders-db] Idle client error:", err.message);
-    });
-    pool = nextPool;
-  }
-  return { pool };
-}
-async function ensureRemindersSchema(dbPool) {
-  if (!schemaReadyPromise) {
-    schemaReadyPromise = (async () => {
-      await dbPool.query(`
-        CREATE TABLE IF NOT EXISTS reminder_users (
-          user_id TEXT PRIMARY KEY,
-          email TEXT NOT NULL,
-          first_name TEXT NOT NULL DEFAULT 'Friend',
-          timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
-          reminders_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-          unsubscribe_token TEXT NOT NULL UNIQUE,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS reminder_opportunities (
-          opportunity_id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
-          title TEXT NOT NULL,
-          benefits TEXT NOT NULL DEFAULT '',
-          requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
-          completed_requirements JSONB NOT NULL DEFAULT '[]'::jsonb,
-          application_url TEXT NOT NULL DEFAULT '',
-          deadline_at TIMESTAMPTZ,
-          status TEXT NOT NULL DEFAULT 'saved',
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS scheduled_reminders (
-          id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
-          opportunity_id TEXT NOT NULL REFERENCES reminder_opportunities(opportunity_id) ON DELETE CASCADE,
-          kind TEXT NOT NULL,
-          send_at TIMESTAMPTZ NOT NULL,
-          local_send_date TEXT NOT NULL,
-          sent_at TIMESTAMPTZ,
-          cancelled_at TIMESTAMPTZ,
-          action_token TEXT NOT NULL UNIQUE,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-
-        CREATE TABLE IF NOT EXISTS reminder_daily_sends (
-          user_id TEXT NOT NULL REFERENCES reminder_users(user_id) ON DELETE CASCADE,
-          local_date TEXT NOT NULL,
-          sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          PRIMARY KEY (user_id, local_date)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_due
-          ON scheduled_reminders (send_at)
-          WHERE sent_at IS NULL AND cancelled_at IS NULL;
-
-        CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_opp
-          ON scheduled_reminders (opportunity_id);
-      `);
-    })().catch((err) => {
-      schemaReadyPromise = null;
-      throw err;
-    });
-  }
-  return schemaReadyPromise;
-}
-
-// server/remindersService.ts
-function generateToken() {
-  return crypto.randomBytes(16).toString("hex");
-}
-function isCronSecretMatch(provided, expected) {
-  if (!provided || !expected) return false;
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length || a.length === 0) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-function resolveAppBaseUrl(requestOrigin) {
-  const configured = (process.env.APP_URL || "").trim();
-  if (configured && configured !== "MY_APP_URL") {
-    return configured.replace(/\/+$/, "");
-  }
-  if (requestOrigin && requestOrigin.trim()) {
-    return requestOrigin.trim().replace(/\/+$/, "");
-  }
-  return "http://localhost:3000";
-}
-var testEmailRateLimits = /* @__PURE__ */ new Map();
-function isTestEmailRateLimited(uid) {
-  const now = Date.now();
-  const windowMs = 6e4;
-  const maxPerWindow = 5;
-  const recent = (testEmailRateLimits.get(uid) || []).filter((ts) => now - ts < windowMs);
-  if (recent.length >= maxPerWindow) {
-    testEmailRateLimits.set(uid, recent);
-    return true;
-  }
-  recent.push(now);
-  testEmailRateLimits.set(uid, recent);
-  return false;
-}
-async function upsertUserRow(client, uid, email, firstName, timezone, remindersEnabled) {
-  const tz = resolveValidTimezone(timezone, "Africa/Lagos");
-  const unsubToken = generateToken();
-  const res = await client.query(
-    `INSERT INTO reminder_users (user_id, email, first_name, timezone, reminders_enabled, unsubscribe_token, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW())
-     ON CONFLICT (user_id) DO UPDATE SET
-       email = EXCLUDED.email,
-       first_name = EXCLUDED.first_name,
-       timezone = EXCLUDED.timezone,
-       reminders_enabled = EXCLUDED.reminders_enabled,
-       updated_at = NOW()
-     RETURNING unsubscribe_token`,
-    [
-      uid,
-      email.slice(0, 200),
-      (firstName || "Friend").slice(0, 80),
-      tz,
-      remindersEnabled,
-      unsubToken
-    ]
-  );
-  return res.rows[0].unsubscribe_token;
-}
-async function handleSyncReminders(user, body) {
-  if (!isRemindersDbConfigured()) {
-    return { status: 200, payload: { ok: true, dbConfigured: false } };
-  }
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    console.warn("[reminders] Invalid DB config:", configError);
-    return {
-      status: 200,
-      payload: {
-        ok: false,
-        dbConfigured: true,
-        dbReachable: false,
-        message: configError || "Invalid REMINDERS_DATABASE_URL."
-      }
-    };
-  }
-  let client = null;
-  try {
-    await ensureRemindersSchema(pool2);
-    client = await pool2.connect();
-    await client.query("BEGIN");
-    const userEmail = (body.user?.email || user.email || `${user.uid}@users.oyaapply.local`).trim();
-    const userFirstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || userEmail.split("@")[0] || "Friend").trim();
-    const userTimezone = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
-    const remindersEnabled = typeof body.user?.remindersEnabled === "boolean" ? body.user.remindersEnabled : true;
-    if (body.action === "delete_account") {
-      await client.query("DELETE FROM reminder_users WHERE user_id = $1", [user.uid]);
-      await client.query("COMMIT");
-      return { status: 200, payload: { ok: true, dbConfigured: true } };
-    }
-    await upsertUserRow(client, user.uid, userEmail, userFirstName, userTimezone, remindersEnabled);
-    if (body.action === "sync_user") {
-      if (!remindersEnabled) {
-        await client.query(
-          `UPDATE scheduled_reminders
-           SET cancelled_at = NOW(), updated_at = NOW()
-           WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
-          [user.uid]
-        );
-      } else {
-        await client.query(
-          `UPDATE scheduled_reminders sr
-           SET cancelled_at = NULL, updated_at = NOW()
-           FROM reminder_opportunities o
-           WHERE sr.opportunity_id = o.opportunity_id
-             AND sr.user_id = $1
-             AND o.status = 'saved'
-             AND sr.sent_at IS NULL
-             AND sr.send_at > NOW()`,
-          [user.uid]
-        );
-      }
-      await client.query("COMMIT");
-      return { status: 200, payload: { ok: true, dbConfigured: true } };
-    }
-    if (body.action === "delete_opportunity") {
-      const oppId = (body.opportunityId || "").trim();
-      if (oppId) {
-        await client.query(
-          `UPDATE scheduled_reminders
-           SET cancelled_at = NOW(), updated_at = NOW()
-           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
-          [oppId, user.uid]
-        );
-        await client.query(
-          "DELETE FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
-          [oppId, user.uid]
-        );
-      }
-      await client.query("COMMIT");
-      return { status: 200, payload: { ok: true, dbConfigured: true } };
-    }
-    if (body.action === "sync_checklist") {
-      const oppId = (body.opportunityId || "").trim();
-      const completed = Array.isArray(body.completedRequirements) ? body.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
-      if (oppId) {
-        await client.query(
-          `UPDATE reminder_opportunities
-           SET completed_requirements = $1::jsonb, updated_at = NOW()
-           WHERE opportunity_id = $2 AND user_id = $3`,
-          [JSON.stringify(completed), oppId, user.uid]
-        );
-      }
-      await client.query("COMMIT");
-      return { status: 200, payload: { ok: true, dbConfigured: true } };
-    }
-    if (body.action === "sync_opportunity" && body.opportunity?.id) {
-      const opp = body.opportunity;
-      const status = opp.status === "applied" || opp.status === "closed" ? opp.status : "saved";
-      const deadlineIso = opp.deadlineAt || null;
-      const reqs = Array.isArray(opp.requirements) ? opp.requirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
-      const completedReqs = Array.isArray(opp.completedRequirements) ? opp.completedRequirements.map((r) => String(r).trim()).filter(Boolean).slice(0, 25) : [];
-      const existingOpp = await client.query(
-        "SELECT deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
-        [opp.id, user.uid]
-      );
-      const prevDeadlineIso = existingOpp.rows[0]?.deadline_at ? existingOpp.rows[0].deadline_at.toISOString() : null;
-      const deadlineChanged = existingOpp.rows.length === 0 || prevDeadlineIso !== deadlineIso;
-      await client.query(
-        `INSERT INTO reminder_opportunities
-          (opportunity_id, user_id, title, benefits, requirements, completed_requirements, application_url, deadline_at, status, updated_at)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, NOW())
-         ON CONFLICT (opportunity_id) DO UPDATE SET
-           title = EXCLUDED.title,
-           benefits = EXCLUDED.benefits,
-           requirements = EXCLUDED.requirements,
-           completed_requirements = EXCLUDED.completed_requirements,
-           application_url = EXCLUDED.application_url,
-           deadline_at = EXCLUDED.deadline_at,
-           status = EXCLUDED.status,
-           updated_at = NOW()
-         WHERE reminder_opportunities.user_id = EXCLUDED.user_id`,
-        [
-          opp.id,
-          user.uid,
-          opp.title.slice(0, 200),
-          (opp.benefits || "").slice(0, 2e3),
-          JSON.stringify(reqs),
-          JSON.stringify(completedReqs),
-          (opp.applicationUrl || "").slice(0, 1e3),
-          deadlineIso,
-          status
-        ]
-      );
-      if (status === "applied") {
-        await client.query(
-          `UPDATE scheduled_reminders
-           SET cancelled_at = NOW(), updated_at = NOW()
-           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
-          [opp.id, user.uid]
-        );
-      } else if (deadlineChanged) {
-        await client.query(
-          `DELETE FROM scheduled_reminders
-           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL`,
-          [opp.id, user.uid]
-        );
-        if (deadlineIso && status === "saved") {
-          const schedule = computeReminderSchedule(deadlineIso, userTimezone);
-          for (const slot of schedule.upcoming) {
-            const remId = `${opp.id}_${slot.kind}`;
-            await client.query(
-              `INSERT INTO scheduled_reminders
-                (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
-               VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
-               ON CONFLICT (id) DO UPDATE SET
-                 send_at = EXCLUDED.send_at,
-                 local_send_date = EXCLUDED.local_send_date,
-                 sent_at = NULL,
-                 cancelled_at = EXCLUDED.cancelled_at,
-                 updated_at = NOW()`,
-              [
-                remId,
-                user.uid,
-                opp.id,
-                slot.kind,
-                slot.sendAtIso,
-                slot.localDate,
-                remindersEnabled ? null : (/* @__PURE__ */ new Date()).toISOString(),
-                generateToken()
-              ]
-            );
-          }
-        }
-      } else if (status === "saved" && remindersEnabled) {
-        await client.query(
-          `UPDATE scheduled_reminders
-           SET cancelled_at = NULL, updated_at = NOW()
-           WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND send_at > NOW()`,
-          [opp.id, user.uid]
-        );
-      }
-      await client.query("COMMIT");
-      return { status: 200, payload: { ok: true, dbConfigured: true } };
-    }
-    await client.query("COMMIT");
-    return { status: 400, payload: { ok: false, message: "Unsupported sync action." } };
-  } catch (err) {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {
-      });
-    }
-    const msg = describeRemindersDbError(err);
-    console.warn("[reminders] Sync skipped due to DB error:", msg);
-    return {
-      status: 200,
-      payload: { ok: false, dbConfigured: true, dbReachable: false, message: msg }
-    };
-  } finally {
-    client?.release();
-  }
-}
-async function handleGetAppliedUpdates(user) {
-  if (!isRemindersDbConfigured()) {
-    return {
-      status: 200,
-      payload: { ok: true, dbConfigured: false, appliedOpportunityIds: [] }
-    };
-  }
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    return {
-      status: 200,
-      payload: {
-        ok: false,
-        dbConfigured: true,
-        dbReachable: false,
-        appliedOpportunityIds: [],
-        message: configError || "Invalid REMINDERS_DATABASE_URL."
-      }
-    };
-  }
-  try {
-    await ensureRemindersSchema(pool2);
-    const oppRes = await pool2.query(
-      `SELECT opportunity_id FROM reminder_opportunities WHERE user_id = $1 AND status = 'applied'`,
-      [user.uid]
-    );
-    const userRes = await pool2.query(
-      `SELECT reminders_enabled FROM reminder_users WHERE user_id = $1`,
-      [user.uid]
-    );
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        dbConfigured: true,
-        dbReachable: true,
-        appliedOpportunityIds: oppRes.rows.map((r) => r.opportunity_id),
-        remindersEnabled: userRes.rows[0]?.reminders_enabled
-      }
-    };
-  } catch (err) {
-    const msg = describeRemindersDbError(err);
-    console.warn("[reminders] Applied-updates check skipped due to DB error:", msg);
-    return {
-      status: 200,
-      payload: {
-        ok: false,
-        dbConfigured: true,
-        dbReachable: false,
-        appliedOpportunityIds: [],
-        message: msg
-      }
-    };
-  }
-}
-async function handleSendDueReminders(cronSecretHeader, requestOrigin) {
-  if (!isCronSecretMatch(cronSecretHeader, process.env.CRON_SECRET)) {
-    return { status: 401, payload: { ok: false, message: "Unauthorized cron secret." } };
-  }
-  if (!getGmailSmtpConfig()) {
-    return {
-      status: 503,
-      payload: { ok: false, message: getMissingGmailConfigMessage() }
-    };
-  }
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    return {
-      status: 503,
-      payload: {
-        ok: false,
-        message: configError || "REMINDERS_DATABASE_URL is not configured."
-      }
-    };
-  }
-  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
-  let client = null;
-  let emailsSent = 0;
-  let remindersMarkedSent = 0;
-  const failures = [];
-  try {
-    await ensureRemindersSchema(pool2);
-    client = await pool2.connect();
-    await client.query("BEGIN");
-    const dueRes = await client.query(
-      `SELECT
-         sr.id,
-         sr.user_id,
-         sr.opportunity_id,
-         sr.kind,
-         sr.send_at,
-         sr.action_token,
-         u.email,
-         u.first_name,
-         u.timezone,
-         u.unsubscribe_token,
-         o.title,
-         o.benefits,
-         o.requirements,
-         o.completed_requirements,
-         o.application_url,
-         o.deadline_at,
-         (
-           SELECT COUNT(*)::text
-           FROM scheduled_reminders sr_prev
-           WHERE sr_prev.opportunity_id = o.opportunity_id
-             AND sr_prev.sent_at IS NOT NULL
-         ) AS prior_sent_count
-       FROM scheduled_reminders sr
-       JOIN reminder_users u ON u.user_id = sr.user_id
-       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
-       WHERE sr.send_at <= NOW()
-         AND sr.sent_at IS NULL
-         AND sr.cancelled_at IS NULL
-         AND u.reminders_enabled = TRUE
-         AND o.status = 'saved'
-         AND (o.deadline_at IS NULL OR o.deadline_at > NOW())
-       ORDER BY o.deadline_at ASC NULLS LAST, sr.send_at ASC
-       FOR UPDATE OF sr SKIP LOCKED`
-    );
-    const byUser = /* @__PURE__ */ new Map();
-    for (const row of dueRes.rows) {
-      const list = byUser.get(row.user_id) || [];
-      list.push(row);
-      byUser.set(row.user_id, list);
-    }
-    for (const [userId, userRows] of byUser.entries()) {
-      const tz = resolveValidTimezone(userRows[0].timezone, "Africa/Lagos");
-      const localToday = DateTime3.now().setZone(tz).toISODate() || DateTime3.utc().toISODate();
-      const alreadyToday = await client.query(
-        "SELECT 1 FROM reminder_daily_sends WHERE user_id = $1 AND local_date = $2",
-        [userId, localToday]
-      );
-      if (alreadyToday.rows.length > 0) {
-        continue;
-      }
-      const oppMap = /* @__PURE__ */ new Map();
-      const allRowIds = userRows.map((r) => r.id);
-      for (const r of userRows) {
-        if (!oppMap.has(r.opportunity_id)) {
-          oppMap.set(r.opportunity_id, r);
-        }
-      }
-      const emailItems = Array.from(oppMap.values()).sort((a, b) => {
-        const ta = a.deadline_at ? a.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
-        const tb = b.deadline_at ? b.deadline_at.getTime() : Number.MAX_SAFE_INTEGER;
-        return ta - tb;
-      }).map((row) => ({
-        opportunityId: row.opportunity_id,
-        title: row.title,
-        benefits: row.benefits || "",
-        requirements: Array.isArray(row.requirements) ? row.requirements : [],
-        completedRequirements: Array.isArray(row.completed_requirements) ? row.completed_requirements : [],
-        isFirstEmailForOpportunity: Number(row.prior_sent_count || "0") === 0,
-        applicationUrl: row.application_url || "",
-        deadlineAtIso: row.deadline_at ? row.deadline_at.toISOString() : null,
-        actionToken: row.action_token
-      }));
-      const built = buildReminderEmail({
-        firstName: userRows[0].first_name,
-        timezone: tz,
-        items: emailItems,
-        appBaseUrl,
-        unsubscribeToken: userRows[0].unsubscribe_token
-      });
-      const sendResult = await sendEmailViaGmail({
-        to: userRows[0].email,
-        subject: built.subject,
-        html: built.html,
-        text: built.text
-      });
-      if (!sendResult.ok) {
-        failures.push({ userId, error: sendResult.message });
-        if (sendResult.isAuthError) {
-          await client.query("COMMIT");
-          return {
-            status: 502,
-            payload: {
-              ok: false,
-              message: sendResult.message,
-              emailsSent,
-              remindersMarkedSent,
-              failures
-            }
-          };
-        }
-        continue;
-      }
-      await client.query(
-        `INSERT INTO reminder_daily_sends (user_id, local_date, sent_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (user_id, local_date) DO NOTHING`,
-        [userId, localToday]
-      );
-      await client.query(
-        `UPDATE scheduled_reminders
-         SET sent_at = NOW(), updated_at = NOW()
-         WHERE id = ANY($1::text[])`,
-        [allRowIds]
-      );
-      emailsSent += 1;
-      remindersMarkedSent += allRowIds.length;
-    }
-    await client.query("COMMIT");
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        emailsSent,
-        remindersMarkedSent,
-        failures
-      }
-    };
-  } catch (err) {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {
-      });
-    }
-    const msg = describeRemindersDbError(err);
-    return { status: 503, payload: { ok: false, message: msg } };
-  } finally {
-    client?.release();
-  }
-}
-async function isUserAdminInFirestore(idToken, uid) {
-  if (!idToken || !uid) return false;
-  const cfg = getFirebaseConfig();
-  if (!cfg || !cfg.projectId || !cfg.firestoreDatabaseId) return false;
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
-  try {
-    const res = await fetch(url, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${idToken}`
-      }
-    });
-    if (!res.ok) return false;
-    const data = await res.json();
-    return data.fields?.is_admin?.booleanValue === true;
-  } catch {
-    return false;
-  }
-}
-function validateTestReminderAccess(params) {
-  if (!params.isAdmin) {
-    return {
-      ok: false,
-      status: 403,
-      message: "Only admin accounts can send test reminders."
-    };
-  }
-  const ownEmail = (params.userEmail || "").trim();
-  if (!isValidRecipientEmail(ownEmail)) {
-    return {
-      ok: false,
-      status: 400,
-      message: "Your signed-in account does not have a valid email address."
-    };
-  }
-  const requested = (params.requestedToEmail || "").trim();
-  if (requested && requested.toLowerCase() !== ownEmail.toLowerCase()) {
-    return {
-      ok: false,
-      status: 403,
-      message: "Test reminders can only be sent to your own signed-in email address."
-    };
-  }
-  return { ok: true, recipientEmail: ownEmail };
-}
-async function handleSendTestReminder(user, body, requestOrigin, idToken) {
-  const isAdmin = await isUserAdminInFirestore(idToken, user.uid);
-  const access = validateTestReminderAccess({
-    isAdmin,
-    userEmail: user.email,
-    requestedToEmail: body.toEmail
-  });
-  if (!access.ok) {
-    return {
-      status: access.status,
-      payload: {
-        ok: false,
-        message: access.message
-      }
-    };
-  }
-  if (!getGmailSmtpConfig()) {
-    return {
-      status: 503,
-      payload: {
-        ok: false,
-        message: getMissingGmailConfigMessage()
-      }
-    };
-  }
-  const recipientEmail = access.recipientEmail;
-  if (isTestEmailRateLimited(user.uid)) {
-    return {
-      status: 429,
-      payload: {
-        ok: false,
-        message: "Too many test emails sent. Wait a minute and try again."
-      }
-    };
-  }
-  const oppId = (body.opportunityId || body.opportunity?.id || "").trim();
-  if (!oppId) {
-    return { status: 400, payload: { ok: false, message: "Missing opportunityId." } };
-  }
-  const appBaseUrl = resolveAppBaseUrl(requestOrigin);
-  const sendWithoutDb = async (opportunity) => {
-    const tz = resolveValidTimezone(body.user?.timezone, "Africa/Lagos");
-    const firstName = (body.user?.firstName || user.displayName?.split(/\s+/)[0] || user.email?.split("@")[0] || "Friend").trim();
-    const built = buildReminderEmail({
-      firstName,
-      timezone: tz,
-      items: [
-        {
-          opportunityId: opportunity.id || oppId,
-          title: opportunity.title,
-          benefits: opportunity.benefits || "",
-          requirements: Array.isArray(opportunity.requirements) ? opportunity.requirements : [],
-          completedRequirements: Array.isArray(opportunity.completedRequirements) ? opportunity.completedRequirements : [],
-          isFirstEmailForOpportunity: true,
-          applicationUrl: opportunity.applicationUrl || "",
-          deadlineAtIso: opportunity.deadlineAt || null,
-          actionToken: generateToken()
-        }
-      ],
-      appBaseUrl,
-      unsubscribeToken: generateToken()
-    });
-    const sendResult = await sendEmailViaGmail({
-      to: recipientEmail,
-      subject: built.subject,
-      html: built.html,
-      text: built.text
-    });
-    if (!sendResult.ok) {
-      return {
-        status: sendResult.status,
-        payload: {
-          ok: false,
-          isAuthError: sendResult.isAuthError,
-          message: sendResult.message
-        }
-      };
-    }
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        sentTo: recipientEmail,
-        subject: built.subject
-      }
-    };
-  };
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    if (body.opportunity) {
-      return sendWithoutDb(body.opportunity);
-    }
-    return {
-      status: 503,
-      payload: {
-        ok: false,
-        message: configError || "Reminders database is not connected yet \u2014 add REMINDERS_DATABASE_URL in Secrets."
-      }
-    };
-  }
-  let dbReachable = true;
-  if (body.opportunity) {
-    const syncRes = await handleSyncReminders(user, {
-      action: "sync_opportunity",
-      user: body.user,
-      opportunity: body.opportunity
-    });
-    if (syncRes.payload.ok === false && syncRes.payload.dbReachable === false) {
-      dbReachable = false;
-    }
-  }
-  if (!dbReachable && body.opportunity) {
-    return sendWithoutDb(body.opportunity);
-  }
-  let client = null;
-  try {
-    await ensureRemindersSchema(pool2);
-    client = await pool2.connect();
-    await client.query("BEGIN");
-    const userRowRes = await client.query(
-      "SELECT email, first_name, timezone, unsubscribe_token FROM reminder_users WHERE user_id = $1",
-      [user.uid]
-    );
-    const oppRowRes = await client.query(
-      "SELECT opportunity_id, title, benefits, requirements, completed_requirements, application_url, deadline_at FROM reminder_opportunities WHERE opportunity_id = $1 AND user_id = $2",
-      [oppId, user.uid]
-    );
-    if (userRowRes.rows.length === 0 || oppRowRes.rows.length === 0) {
-      await client.query("ROLLBACK");
-      if (body.opportunity) {
-        return sendWithoutDb(body.opportunity);
-      }
-      return { status: 404, payload: { ok: false, message: "Opportunity not found for reminder." } };
-    }
-    const userRow = userRowRes.rows[0];
-    const oppRow = oppRowRes.rows[0];
-    const nextRemRes = await client.query(
-      `SELECT id, kind, action_token
-       FROM scheduled_reminders
-       WHERE opportunity_id = $1
-         AND user_id = $2
-         AND sent_at IS NULL
-         AND cancelled_at IS NULL
-       ORDER BY send_at ASC
-       LIMIT 1
-       FOR UPDATE`,
-      [oppId, user.uid]
-    );
-    const priorRes = await client.query(
-      "SELECT COUNT(*)::text AS count FROM scheduled_reminders WHERE opportunity_id = $1 AND sent_at IS NOT NULL",
-      [oppId]
-    );
-    const isFirst = Number(priorRes.rows[0]?.count || "0") === 0;
-    let actionToken = nextRemRes.rows[0]?.action_token;
-    let targetReminderId = nextRemRes.rows[0]?.id || null;
-    if (!actionToken) {
-      actionToken = generateToken();
-      const adhocId = `${oppId}_test_${Date.now()}`;
-      await client.query(
-        `INSERT INTO scheduled_reminders
-          (id, user_id, opportunity_id, kind, send_at, local_send_date, sent_at, cancelled_at, action_token)
-         VALUES ($1, $2, $3, 'day_of', NOW(), $4, NULL, NULL, $5)`,
-        [
-          adhocId,
-          user.uid,
-          oppId,
-          DateTime3.now().setZone(resolveValidTimezone(userRow.timezone)).toISODate() || "2026-12-16",
-          actionToken
-        ]
-      );
-      targetReminderId = adhocId;
-    }
-    const built = buildReminderEmail({
-      firstName: userRow.first_name,
-      timezone: userRow.timezone,
-      items: [
-        {
-          opportunityId: oppRow.opportunity_id,
-          title: oppRow.title,
-          benefits: oppRow.benefits || "",
-          requirements: Array.isArray(oppRow.requirements) ? oppRow.requirements : [],
-          completedRequirements: Array.isArray(oppRow.completed_requirements) ? oppRow.completed_requirements : [],
-          isFirstEmailForOpportunity: isFirst,
-          applicationUrl: oppRow.application_url || "",
-          deadlineAtIso: oppRow.deadline_at ? oppRow.deadline_at.toISOString() : null,
-          actionToken
-        }
-      ],
-      appBaseUrl,
-      unsubscribeToken: userRow.unsubscribe_token
-    });
-    const sendResult = await sendEmailViaGmail({
-      to: recipientEmail,
-      subject: built.subject,
-      html: built.html,
-      text: built.text
-    });
-    if (!sendResult.ok) {
-      await client.query("ROLLBACK");
-      return {
-        status: sendResult.status,
-        payload: {
-          ok: false,
-          isAuthError: sendResult.isAuthError,
-          message: sendResult.message
-        }
-      };
-    }
-    if (targetReminderId && recipientEmail.toLowerCase() === userRow.email.toLowerCase()) {
-      await client.query(
-        "UPDATE scheduled_reminders SET sent_at = NOW(), updated_at = NOW() WHERE id = $1",
-        [targetReminderId]
-      );
-    }
-    await client.query("COMMIT");
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        sentTo: recipientEmail,
-        subject: built.subject
-      }
-    };
-  } catch (err) {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {
-      });
-    }
-    if (body.opportunity) {
-      return sendWithoutDb(body.opportunity);
-    }
-    const msg = describeRemindersDbError(err);
-    return { status: 503, payload: { ok: false, message: msg } };
-  } finally {
-    client?.release();
-  }
-}
-async function handleAppliedByToken(token, requestOrigin) {
-  const appUrl = resolveAppBaseUrl(requestOrigin);
-  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
-    return {
-      status: 400,
-      html: buildActionPageHtml({
-        title: "Invalid link",
-        message: "This reminder link is invalid or incomplete.",
-        appUrl
-      })
-    };
-  }
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    return {
-      status: 503,
-      html: buildActionPageHtml({
-        title: "Reminders unavailable",
-        message: configError || "The reminders database is not connected yet.",
-        appUrl
-      })
-    };
-  }
-  let client = null;
-  try {
-    await ensureRemindersSchema(pool2);
-    client = await pool2.connect();
-    await client.query("BEGIN");
-    const found = await client.query(
-      `SELECT sr.opportunity_id, sr.user_id, o.title
-       FROM scheduled_reminders sr
-       JOIN reminder_opportunities o ON o.opportunity_id = sr.opportunity_id
-       WHERE sr.action_token = $1
-       LIMIT 1`,
-      [token]
-    );
-    if (found.rows.length === 0) {
-      await client.query("ROLLBACK");
-      return {
-        status: 404,
-        html: buildActionPageHtml({
-          title: "Link expired",
-          message: "We could not find that reminder anymore \u2014 it may have already been removed.",
-          appUrl
-        })
-      };
-    }
-    const { opportunity_id, user_id, title } = found.rows[0];
-    await client.query(
-      `UPDATE reminder_opportunities
-       SET status = 'applied', updated_at = NOW()
-       WHERE opportunity_id = $1 AND user_id = $2`,
-      [opportunity_id, user_id]
-    );
-    await client.query(
-      `UPDATE scheduled_reminders
-       SET cancelled_at = NOW(), updated_at = NOW()
-       WHERE opportunity_id = $1 AND user_id = $2 AND sent_at IS NULL AND cancelled_at IS NULL`,
-      [opportunity_id, user_id]
-    );
-    await client.query("COMMIT");
-    return {
-      status: 200,
-      html: buildActionPageHtml({
-        title: "Marked as applied!",
-        message: `Nice work. We stopped all remaining reminders for "${title}".`,
-        appUrl
-      })
-    };
-  } catch {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {
-      });
-    }
-    return {
-      status: 503,
-      html: buildActionPageHtml({
-        title: "Something went wrong",
-        message: "Could not update your reminder right now. Please try again in the app.",
-        appUrl
-      })
-    };
-  } finally {
-    client?.release();
-  }
-}
-async function handleUnsubscribeByToken(token, requestOrigin) {
-  const appUrl = resolveAppBaseUrl(requestOrigin);
-  if (!/^[a-zA-Z0-9_-]{16,128}$/.test(token)) {
-    return {
-      status: 400,
-      html: buildActionPageHtml({
-        title: "Invalid unsubscribe link",
-        message: "This unsubscribe link is invalid or incomplete.",
-        appUrl
-      })
-    };
-  }
-  const { pool: pool2, error: configError } = getRemindersPoolResult();
-  if (!pool2) {
-    return {
-      status: 503,
-      html: buildActionPageHtml({
-        title: "Reminders unavailable",
-        message: configError || "The reminders database is not connected yet.",
-        appUrl
-      })
-    };
-  }
-  let client = null;
-  try {
-    await ensureRemindersSchema(pool2);
-    client = await pool2.connect();
-    await client.query("BEGIN");
-    const res = await client.query(
-      `UPDATE reminder_users
-       SET reminders_enabled = FALSE, updated_at = NOW()
-       WHERE unsubscribe_token = $1
-       RETURNING user_id`,
-      [token]
-    );
-    if (res.rows.length === 0) {
-      await client.query("ROLLBACK");
-      return {
-        status: 404,
-        html: buildActionPageHtml({
-          title: "Link not found",
-          message: "We could not find an account matching this unsubscribe link.",
-          appUrl
-        })
-      };
-    }
-    await client.query(
-      `UPDATE scheduled_reminders
-       SET cancelled_at = NOW(), updated_at = NOW()
-       WHERE user_id = $1 AND sent_at IS NULL AND cancelled_at IS NULL`,
-      [res.rows[0].user_id]
-    );
-    await client.query("COMMIT");
-    return {
-      status: 200,
-      html: buildActionPageHtml({
-        title: "Unsubscribed from reminders",
-        message: "We turned off email reminders and cancelled all upcoming ones. You can turn them back on anytime in your Profile.",
-        appUrl
-      })
-    };
-  } catch {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {
-      });
-    }
-    return {
-      status: 503,
-      html: buildActionPageHtml({
-        title: "Something went wrong",
-        message: "Could not update your reminder settings right now. Try again in your Profile.",
-        appUrl
-      })
-    };
-  } finally {
-    client?.release();
-  }
 }
 
 // server.ts
@@ -3270,6 +4029,29 @@ async function startServer() {
     } catch (err) {
       console.error("[unsubscribe] Unhandled route error:", err);
       res.status(503).type("text/plain").send("Could not unsubscribe right now.");
+    }
+  });
+  app.get("/api/admin/dashboard", async (req, res) => {
+    try {
+      const tz = typeof req.query.tz === "string" ? req.query.tz : void 0;
+      const result = await handleGetAdminDashboard(req.headers.authorization, tz);
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[admin/dashboard] Unhandled route error:", err);
+      res.status(500).json({ ok: false, message: "Could not load admin dashboard." });
+    }
+  });
+  app.patch("/api/admin/feedback/:id", async (req, res) => {
+    try {
+      const result = await handlePatchAdminFeedback(
+        req.headers.authorization,
+        req.params.id,
+        req.body
+      );
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error("[admin/feedback] Unhandled route error:", err);
+      res.status(500).json({ ok: false, message: "Could not update feedback." });
     }
   });
   app.use((err, _req, res, next) => {

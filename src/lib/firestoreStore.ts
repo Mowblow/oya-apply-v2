@@ -22,6 +22,7 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import { computeReminderSchedule } from './deadline';
 import type {
   EligibilityOverrideValue,
+  FeedbackType,
   Opportunity,
   OpportunityCategory,
   OpportunityStatus,
@@ -143,6 +144,7 @@ export async function ensureUserProfile(
       cgpaScale: d.cgpaScale ? String(d.cgpaScale) : undefined,
       graduationYear: d.graduationYear ? String(d.graduationYear) : undefined,
       is_admin: d.is_admin === true,
+      lastActiveAt: tsToIso(d.lastActiveAt),
     };
   }
 
@@ -214,6 +216,14 @@ export async function updateUserProfileDoc(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function touchUserLastActive(uid: string): Promise<void> {
+  const ref = doc(db, 'users', uid);
+  await updateDoc(ref, {
+    lastActiveAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export async function deleteUserAccountData(uid: string): Promise<void> {
@@ -556,6 +566,8 @@ export async function logExtractionClientFallback(params: {
   inputType: SourceType;
   model: string;
   rawResponse: string;
+  rawInput?: string;
+  durationMs?: number;
   error: string | null;
 }): Promise<void> {
   const path = 'extractionLogs';
@@ -565,9 +577,49 @@ export async function logExtractionClientFallback(params: {
       inputType: params.inputType,
       model: params.model.slice(0, 100),
       rawResponse: params.rawResponse.slice(0, 19000),
+      rawInput: params.rawInput ? params.rawInput.slice(0, 15000) : null,
+      durationMs:
+        typeof params.durationMs === 'number' && Number.isFinite(params.durationMs)
+          ? Math.min(600000, Math.max(0, Math.round(params.durationMs)))
+          : null,
       error: params.error ? params.error.slice(0, 1900) : null,
       createdAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function createFeedbackDoc(params: {
+  userId: string;
+  email: string;
+  type: FeedbackType;
+  message: string;
+  screenshotDataUrl?: string | null;
+  canContact: boolean;
+  page: string;
+  device: string;
+  appVersion: string;
+}): Promise<string> {
+  const path = 'feedback';
+  try {
+    const docRef = await addDoc(collection(db, path), {
+      userId: params.userId,
+      email: params.email.slice(0, 200),
+      type: params.type,
+      message: params.message.slice(0, 2000),
+      screenshotDataUrl: params.screenshotDataUrl
+        ? params.screenshotDataUrl.slice(0, 449999)
+        : null,
+      canContact: Boolean(params.canContact),
+      page: (params.page || '/').slice(0, 200),
+      device: (params.device || 'Unknown').slice(0, 300),
+      appVersion: (params.appVersion || '1.0.0').slice(0, 40),
+      status: 'new',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return docRef.id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

@@ -153,9 +153,26 @@ export async function ensureRemindersSchema(dbPool: Pool): Promise<void> {
           local_send_date TEXT NOT NULL,
           sent_at TIMESTAMPTZ,
           cancelled_at TIMESTAMPTZ,
+          failed_at TIMESTAMPTZ,
+          last_error TEXT,
           action_token TEXT NOT NULL UNIQUE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+        ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS last_error TEXT;
+
+        CREATE TABLE IF NOT EXISTS reminder_attempts (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          recipient_email TEXT NOT NULL DEFAULT '',
+          opportunity_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          reminder_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          opportunity_titles JSONB NOT NULL DEFAULT '[]'::jsonb,
+          status TEXT NOT NULL,
+          error TEXT,
+          attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS reminder_daily_sends (
@@ -171,6 +188,9 @@ export async function ensureRemindersSchema(dbPool: Pool): Promise<void> {
 
         CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_opp
           ON scheduled_reminders (opportunity_id);
+
+        CREATE INDEX IF NOT EXISTS idx_reminder_attempts_attempted_at
+          ON reminder_attempts (attempted_at DESC);
       `);
     })().catch((err) => {
       schemaReadyPromise = null;

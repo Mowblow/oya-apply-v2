@@ -42,6 +42,7 @@ interface TrackerScreenProps {
   onSelectOpportunity: (opp: Opportunity) => void;
   onOpenProfile: () => void;
   onUndoApplied: (opp: Opportunity) => void;
+  onOpenFeedback?: () => void;
 }
 
 const FILTER_OPTIONS: Array<{ id: FilterChip; label: string }> = [
@@ -67,6 +68,7 @@ export function TrackerScreen({
   onSelectOpportunity,
   onOpenProfile,
   onUndoApplied,
+  onOpenFeedback,
 }: TrackerScreenProps) {
   const tz = profile?.timezone || 'Africa/Lagos';
   const nowIso = useLiveNow(opportunities.map((o) => (o.status === 'saved' ? o.deadlineAt : null)));
@@ -253,6 +255,18 @@ export function TrackerScreen({
           />
         )}
       </div>
+
+      {onOpenFeedback && (
+        <footer className="mt-10 flex items-center justify-center border-t border-[var(--border)] pt-5">
+          <button
+            type="button"
+            onClick={onOpenFeedback}
+            className="inline-flex min-h-[44px] items-center px-3 text-[15px] font-bold text-[var(--muted)] underline underline-offset-4 transition-colors hover:text-[var(--text)]"
+          >
+            Feedback
+          </button>
+        </footer>
+      )}
     </AppShell>
   );
 }

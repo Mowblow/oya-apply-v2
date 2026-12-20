@@ -14,6 +14,7 @@ export {
 } from './Field';
 export { GuessedHighlight } from './GuessedHighlight';
 export {
+  AdminIcon,
   AppliedIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -21,6 +22,7 @@ export {
   ClipboardIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FeedbackIcon,
   HelpCircleIcon,
   ImageIcon,
   LinkIcon,

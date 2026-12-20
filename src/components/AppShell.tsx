@@ -1,11 +1,13 @@
-import type { ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
 import type { EffectiveTheme } from '../lib/theme';
 import type { UserProfile } from '../types';
 import { Logo } from './Logo';
 import { ThemeToggle } from './ThemeToggle';
 import {
+  AdminIcon,
   AppliedIcon,
   Button,
+  FeedbackIcon,
   MoonIcon,
   PlusIcon,
   ProfileIcon,
@@ -13,12 +15,19 @@ import {
   TrackerIcon,
 } from './ui';
 
-export type AppShellNavKey = 'tracker' | 'applied' | 'profile' | 'add';
+export type AppShellNavKey = 'tracker' | 'applied' | 'profile' | 'add' | 'admin';
+
+export const AppShellExtrasContext = createContext<{
+  onOpenFeedback?: () => void;
+  onOpenAdmin?: () => void;
+}>({});
 
 export interface AppShellProps {
   activeNav: AppShellNavKey;
   onNavigate: (nav: 'tracker' | 'applied' | 'profile') => void;
   onOpenAdd: () => void;
+  onOpenFeedback?: () => void;
+  onOpenAdmin?: () => void;
   trackerCount?: number;
   appliedCount?: number;
   profile: UserProfile | null;
@@ -56,6 +65,8 @@ export function AppShell({
   activeNav,
   onNavigate,
   onOpenAdd,
+  onOpenFeedback,
+  onOpenAdmin,
   trackerCount = 0,
   appliedCount = 0,
   profile,
@@ -64,6 +75,10 @@ export function AppShell({
   hideMobileBottomNav = false,
   children,
 }: AppShellProps) {
+  const extras = useContext(AppShellExtrasContext);
+  const handleOpenFeedback = onOpenFeedback ?? extras.onOpenFeedback;
+  const handleOpenAdmin = onOpenAdmin ?? extras.onOpenAdmin;
+  const isAdmin = profile?.is_admin === true;
   const isDark = effectiveTheme === 'dark';
   const navItems: Array<{
     key: 'tracker' | 'applied' | 'profile';
@@ -140,9 +155,35 @@ export function AppShell({
               </button>
             );
           })}
+          {isAdmin && handleOpenAdmin && (
+            <button
+              type="button"
+              aria-current={activeNav === 'admin' ? 'page' : undefined}
+              onClick={handleOpenAdmin}
+              className={`flex min-h-[48px] w-full items-center gap-3 rounded-[12px] px-3 text-left text-[17px] font-bold transition-colors duration-150 ${
+                activeNav === 'admin'
+                  ? 'border border-[var(--border)] bg-[var(--card)] text-[var(--text)]'
+                  : 'border border-transparent text-[var(--text)] hover:bg-[var(--card)]/60'
+              }`}
+            >
+              <AdminIcon className="h-5 w-5 shrink-0" />
+              <span className="flex-1 truncate">Admin</span>
+            </button>
+          )}
         </nav>
 
         <div className="mt-auto flex flex-col gap-2">
+          {handleOpenFeedback && (
+            <button
+              type="button"
+              onClick={handleOpenFeedback}
+              className="flex min-h-[48px] w-full items-center gap-3 rounded-[12px] border border-transparent px-3 text-left text-[17px] font-bold text-[var(--text)] transition-colors duration-150 hover:bg-[var(--card)]/60"
+            >
+              <FeedbackIcon className="h-5 w-5 shrink-0" />
+              <span>Send feedback</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleTheme}

@@ -22,6 +22,7 @@
         "cgpaScale": { "type": "string", "maxLength": 10 },
         "graduationYear": { "type": "string", "maxLength": 10 },
         "is_admin": { "type": "boolean" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -90,35 +91,62 @@
     },
     "ExtractionLog": {
       "title": "ExtractionLog",
-      "description": "Audit log of Gemini extraction requests and responses.",
+      "description": "Audit log of extraction requests, read duration, raw input summary, and responses.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "inputType": { "type": "string", "enum": ["text", "link", "screenshot"] },
         "model": { "type": "string", "minLength": 1, "maxLength": 100 },
         "rawResponse": { "type": "string", "maxLength": 20000 },
+        "rawInput": { "type": "string", "maxLength": 15000 },
+        "durationMs": { "type": "number" },
         "error": { "type": "string", "maxLength": 2000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "inputType", "model", "rawResponse", "createdAt"]
+    },
+    "Feedback": {
+      "title": "Feedback",
+      "description": "User-submitted bug reports, complaints, ideas, and questions with optional compressed screenshot and admin triage notes.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "enum": ["bug", "complaint", "idea", "question"] },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "screenshotDataUrl": { "type": "string", "maxLength": 450000 },
+        "canContact": { "type": "boolean" },
+        "page": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "device": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "appVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["new", "in_progress", "resolved"] },
+        "adminNote": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "type", "message", "canContact", "page", "device", "appVersion", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User profile and academic preferences, readable and writable only by the owning user."
+      "description": "User profile and academic preferences, readable and writable by the owning user, and readable by verified admins."
     },
     "/opportunities/{opportunityId}": {
       "schema": { "$ref": "#/entities/Opportunity" },
-      "description": "Opportunities saved by the user, readable and writable only where userId == request.auth.uid."
+      "description": "Opportunities saved by the user, readable and writable where userId == request.auth.uid, and readable by verified admins."
     },
     "/reminders/{reminderId}": {
       "schema": { "$ref": "#/entities/Reminder" },
-      "description": "Deduplicated reminders for an opportunity, ID forced to opportunityId + '_' + kind."
+      "description": "Deduplicated reminders for an opportunity, ID forced to opportunityId + '_' + kind, readable by owner or verified admins."
     },
     "/extractionLogs/{logId}": {
       "schema": { "$ref": "#/entities/ExtractionLog" },
-      "description": "Extraction log records scoped strictly to the owning user."
+      "description": "Extraction log records scoped strictly to the owning user, readable by verified admins."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/Feedback" },
+      "description": "User feedback items, creatable and readable by owner (status forced to new), readable and updatable (status, adminNote) by verified admins."
     }
   }
 }

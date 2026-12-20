@@ -12,8 +12,10 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
+import { readCachedLastActiveMs, shouldUpdateLastActive, writeCachedLastActiveMs } from './lib/activity';
 import { isUserEmailReady, mapFirebaseAuthError } from './lib/authHelpers';
 import {
+  createFeedbackDoc,
   createOpportunityWithReminders,
   deleteOpportunityWithReminders,
   deleteUserAccountData,
@@ -22,6 +24,7 @@ import {
   subscribeOpportunities,
   subscribeReminders,
   toggleOpportunityApplied,
+  touchUserLastActive,
   updateOpportunityChecklist,
   updateOpportunityDetails,
   updateOpportunityEligibilityOverrides,
@@ -47,6 +50,8 @@ import {
   type ThemePreference,
 } from './lib/theme';
 import { AddScreen, type AddDraftState } from './components/AddScreen';
+import { AdminDashboardScreen } from './components/AdminDashboardScreen';
+import { AppShellExtrasContext } from './components/AppShell';
 import {
   ConfirmScreen,
   extractionToConfirmDraft,
@@ -54,6 +59,7 @@ import {
   type ConfirmDraft,
 } from './components/ConfirmScreen';
 import { DetailScreen } from './components/DetailScreen';
+import { FeedbackModal, type FeedbackSubmitPayload } from './components/FeedbackModal';
 import { OnboardingScreen } from './components/OnboardingScreen';
 import { ProfileScreen } from './components/ProfileScreen';
 import { TrackerScreen, type FilterChip } from './components/TrackerScreen';
@@ -68,7 +74,7 @@ import type {
   UserProfile,
 } from './types';
 
-type Screen = 'tracker' | 'add' | 'confirm' | 'detail' | 'profile';
+type Screen = 'tracker' | 'add' | 'confirm' | 'detail' | 'profile' | 'admin';
 
 const DEMO_STORAGE_KEY = 'oya_apply_demo_v1';
 
@@ -92,7 +98,12 @@ export default function App() {
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
 
-  const [screen, setScreen] = useState<Screen>('tracker');
+  const [screen, setScreen] = useState<Screen>(() =>
+    typeof window !== 'undefined' && window.location.pathname === '/admin'
+      ? 'admin'
+      : 'tracker'
+  );
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [trackerTab, setTrackerTab] = useState<'tracker' | 'applied'>('tracker');
   const [filter, setFilter] = useState<FilterChip>('all');
   const [selectedOppId, setSelectedOppId] = useState<string | null>(null);
@@ -149,6 +160,64 @@ export default function App() {
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [screen, trackerTab]);
+
+  // Keep /admin URL synced with browser back/forward
+  useEffect(() => {
+    const onPopState = () => {
+      if (window.location.pathname === '/admin') {
+        setScreen('admin');
+      } else {
+        setScreen((prev) => (prev === 'admin' ? 'tracker' : prev));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Redirect non-admins away from /admin to the tracker
+  useEffect(() => {
+    if (!authReady) return;
+    const onAdminPath =
+      screen === 'admin' ||
+      (typeof window !== 'undefined' && window.location.pathname === '/admin');
+    if (!onAdminPath) return;
+
+    const shouldRedirect =
+      !user ||
+      !isUserEmailReady(user) ||
+      (profile !== null && profile.is_admin !== true);
+
+    if (shouldRedirect) {
+      if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
+        window.history.replaceState({}, '', '/');
+      }
+      setScreen('tracker');
+    }
+  }, [authReady, user, profile, screen]);
+
+  // Update lastActiveAt on the user's profile at most once per hour
+  useEffect(() => {
+    if (!authReady || !user || !isUserEmailReady(user) || !profile) return;
+
+    const uid = user.uid;
+    const maybeTouchLastActive = () => {
+      const nowMs = Date.now();
+      const shouldUpdate = shouldUpdateLastActive({
+        lastActiveIso: profile.lastActiveAt,
+        cachedTimestampMs: readCachedLastActiveMs(uid),
+        nowMs,
+      });
+      if (!shouldUpdate) return;
+      writeCachedLastActiveMs(uid, nowMs);
+      const nextIso = new Date(nowMs).toISOString();
+      setProfile((prev) => (prev && prev.userId === uid ? { ...prev, lastActiveAt: nextIso } : prev));
+      void touchUserLastActive(uid).catch(() => {});
+    };
+
+    maybeTouchLastActive();
+    window.addEventListener('focus', maybeTouchLastActive);
+    return () => window.removeEventListener('focus', maybeTouchLastActive);
+  }, [authReady, user, profile, screen]);
 
   // Firebase Auth listener
   useEffect(() => {
@@ -945,13 +1014,88 @@ export default function App() {
   const selectedOpportunity =
     opportunities.find((o) => o.id === selectedOppId) || null;
   const openProfileFrom = (from: 'tracker' | 'confirm', field?: keyof UserProfile) => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
+      window.history.pushState({}, '', '/');
+    }
     setProfileReturnScreen(from);
     setProfileFocusField(field);
     setScreen('profile');
   };
 
+  const navigateScreen = (next: Exclude<Screen, 'admin'>) => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
+      window.history.pushState({}, '', '/');
+    }
+    setScreen(next);
+  };
+
+  const openAdminDashboard = () => {
+    if (profile?.is_admin !== true) {
+      navigateScreen('tracker');
+      return;
+    }
+    if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setScreen('admin');
+  };
+
+  const handleSubmitFeedback = async (payload: FeedbackSubmitPayload) => {
+    if (isDemo && !user) {
+      return;
+    }
+    if (!user) {
+      throw new Error('Sign in required to send feedback.');
+    }
+    await createFeedbackDoc({
+      userId: user.uid,
+      email: payload.email || user.email || '',
+      type: payload.type,
+      message: payload.message,
+      screenshotDataUrl: payload.screenshotDataUrl,
+      canContact: payload.canContact,
+      page: payload.page,
+      device: payload.device,
+      appVersion: payload.appVersion,
+    });
+  };
+
+  const currentFeedbackPage =
+    screen === 'admin'
+      ? '/admin'
+      : screen === 'tracker'
+        ? trackerTab === 'applied'
+          ? '/applied'
+          : '/tracker'
+        : `/${screen}`;
+
   return (
-    <>
+    <AppShellExtrasContext.Provider
+      value={{
+        onOpenFeedback: () => setFeedbackOpen(true),
+        onOpenAdmin: profile?.is_admin === true ? openAdminDashboard : undefined,
+      }}
+    >
+      {screen === 'admin' && Boolean(user) && profile?.is_admin === true && profile && (
+        <AdminDashboardScreen
+          profile={profile}
+          opportunities={opportunities}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onNavigate={(nav) => {
+            if (nav === 'profile') {
+              openProfileFrom('tracker');
+            } else {
+              setTrackerTab(nav);
+              navigateScreen('tracker');
+            }
+          }}
+          onOpenAdd={() => navigateScreen('add')}
+          getIdToken={getIdToken}
+          onUnauthorized={() => navigateScreen('tracker')}
+        />
+      )}
+
       {screen === 'tracker' && (
         <TrackerScreen
           activeTab={trackerTab}
@@ -965,13 +1109,14 @@ export default function App() {
           isDemo={isDemo && !user}
           effectiveTheme={effectiveTheme}
           onToggleTheme={handleToggleTheme}
-          onOpenAdd={() => setScreen('add')}
+          onOpenAdd={() => navigateScreen('add')}
           onSelectOpportunity={(opp) => {
             setSelectedOppId(opp.id);
-            setScreen('detail');
+            navigateScreen('detail');
           }}
           onOpenProfile={() => openProfileFrom('tracker')}
           onUndoApplied={(opp) => handleToggleApplied(opp, false)}
+          onOpenFeedback={() => setFeedbackOpen(true)}
         />
       )}
 
@@ -981,15 +1126,17 @@ export default function App() {
           onDraftChange={setAddDraft}
           userTimezone={profile?.timezone || 'Africa/Lagos'}
           getIdToken={getIdToken}
-          onBack={() => setScreen('tracker')}
+          onBack={() => navigateScreen('tracker')}
           onExtracted={handleExtracted}
-          onLogClientFallback={async (inputType, model, rawResponse, error) => {
+          onLogClientFallback={async (inputType, model, rawResponse, error, extras) => {
             if (user) {
               await logExtractionClientFallback({
                 userId: user.uid,
                 inputType,
                 model,
                 rawResponse,
+                rawInput: extras?.rawInput,
+                durationMs: extras?.durationMs,
                 error,
               });
             }
@@ -1003,7 +1150,7 @@ export default function App() {
               openProfileFrom('tracker');
             } else {
               setTrackerTab(nav);
-              setScreen('tracker');
+              navigateScreen('tracker');
             }
           }}
         />
@@ -1022,23 +1169,23 @@ export default function App() {
             } else {
               setConfirmDraft(null);
               setTrackerTab(nav);
-              setScreen('tracker');
+              navigateScreen('tracker');
             }
           }}
           onOpenAdd={() => {
             setConfirmDraft(null);
-            setScreen('add');
+            navigateScreen('add');
           }}
           onBack={() => {
             if (confirmDraft.mode === 'edit') {
-              setScreen('detail');
+              navigateScreen('detail');
             } else {
-              setScreen('add');
+              navigateScreen('add');
             }
           }}
           onCancel={() => {
             setConfirmDraft(null);
-            setScreen(confirmDraft.mode === 'edit' ? 'detail' : 'tracker');
+            navigateScreen(confirmDraft.mode === 'edit' ? 'detail' : 'tracker');
           }}
           onOpenProfileField={(field) => openProfileFrom('confirm', field)}
           onSave={handleSaveConfirm}
@@ -1058,15 +1205,15 @@ export default function App() {
               openProfileFrom('tracker');
             } else {
               setTrackerTab(nav);
-              setScreen('tracker');
+              navigateScreen('tracker');
             }
           }}
-          onOpenAdd={() => setScreen('add')}
-          onBack={() => setScreen('tracker')}
+          onOpenAdd={() => navigateScreen('add')}
+          onBack={() => navigateScreen('tracker')}
           onEdit={(opp) => {
             const tz = profile?.timezone || 'Africa/Lagos';
             setConfirmDraft(opportunityToConfirmDraft(opp, tz));
-            setScreen('confirm');
+            navigateScreen('confirm');
           }}
           onToggleApplied={handleToggleApplied}
           onDelete={handleDeleteOpportunity}
@@ -1089,13 +1236,14 @@ export default function App() {
           isDemo={isDemo && !user}
           effectiveTheme={effectiveTheme}
           onToggleTheme={handleToggleTheme}
-          onOpenAdd={() => setScreen('add')}
+          onOpenAdd={() => navigateScreen('add')}
           onSelectOpportunity={(opp) => {
             setSelectedOppId(opp.id);
-            setScreen('detail');
+            navigateScreen('detail');
           }}
           onOpenProfile={() => openProfileFrom('tracker')}
           onUndoApplied={(opp) => handleToggleApplied(opp, false)}
+          onOpenFeedback={() => setFeedbackOpen(true)}
         />
       )}
 
@@ -1111,28 +1259,39 @@ export default function App() {
           onToggleTheme={handleToggleTheme}
           onNavigate={(nav) => {
             if (nav === 'profile') {
-              setScreen('profile');
+              navigateScreen('profile');
             } else {
               if (profileReturnScreen === 'confirm') {
                 setConfirmDraft(null);
               }
               setTrackerTab(nav);
-              setScreen('tracker');
+              navigateScreen('tracker');
             }
           }}
           onOpenAdd={() => {
             if (profileReturnScreen === 'confirm') {
               setConfirmDraft(null);
             }
-            setScreen('add');
+            navigateScreen('add');
           }}
+          onOpenFeedback={() => setFeedbackOpen(true)}
+          onOpenAdmin={profile.is_admin === true ? openAdminDashboard : undefined}
           onChangeThemePreference={handleChangeThemePreference}
-          onBack={() => setScreen(profileReturnScreen)}
+          onBack={() => navigateScreen(profileReturnScreen)}
           onSaveProfile={handleSaveProfile}
           onSignOut={handleSignOut}
           onDeleteAccount={handleDeleteAccount}
         />
       )}
-    </>
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        userId={user?.uid || profile?.userId || 'demo-student'}
+        userEmail={profile?.email || user?.email || ''}
+        currentPage={currentFeedbackPage}
+        onSubmitFeedback={handleSubmitFeedback}
+      />
+    </AppShellExtrasContext.Provider>
   );
 }

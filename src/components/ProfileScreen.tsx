@@ -5,10 +5,12 @@ import { deriveFirstName, getTimezoneOptions } from '../lib/timezones';
 import type { Opportunity, UserProfile } from '../types';
 import { AppShell } from './AppShell';
 import {
+  AdminIcon,
   Button,
   Card,
   CardTitle,
   ChevronLeftIcon,
+  FeedbackIcon,
   FieldGroup,
   FieldLabel,
   Input,
@@ -28,6 +30,8 @@ interface ProfileScreenProps {
   onToggleTheme?: () => void;
   onNavigate?: (nav: 'tracker' | 'applied' | 'profile') => void;
   onOpenAdd?: () => void;
+  onOpenFeedback?: () => void;
+  onOpenAdmin?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onBack: () => void;
   onSaveProfile: (updates: Partial<Omit<UserProfile, 'userId'>>) => Promise<void>;
@@ -82,6 +86,8 @@ export function ProfileScreen({
   onToggleTheme = () => {},
   onNavigate,
   onOpenAdd,
+  onOpenFeedback,
+  onOpenAdmin,
   onChangeThemePreference,
   onBack,
   onSaveProfile,
@@ -644,6 +650,41 @@ export function ProfileScreen({
           </Button>
         </div>
       </Card>
+
+      {onOpenFeedback && (
+        <Card aria-labelledby="prof-feedback-heading" className="mt-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-[1_1_260px]">
+              <CardTitle id="prof-feedback-heading">Send feedback</CardTitle>
+              <p className="m-0 mt-1 text-[15px] leading-[1.4] text-[var(--muted)]">
+                Report a bug, share an idea, or ask us a question.
+              </p>
+            </div>
+            <div className="flex w-full flex-wrap gap-3 min-[640px]:w-auto">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={onOpenFeedback}
+                className="h-[52px] w-full min-[640px]:w-auto min-[640px]:min-w-[200px]"
+              >
+                <FeedbackIcon className="h-5 w-5 shrink-0" />
+                <span>Send feedback</span>
+              </Button>
+              {profile.is_admin === true && onOpenAdmin && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={onOpenAdmin}
+                  className="h-[52px] w-full min-[640px]:w-auto min-[640px]:min-w-[200px]"
+                >
+                  <AdminIcon className="h-5 w-5 shrink-0" />
+                  <span>Admin dashboard</span>
+                </Button>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
 
       <Card aria-labelledby="prof-account-heading" className="mt-[40px]">
         <CardTitle id="prof-account-heading">Account</CardTitle>

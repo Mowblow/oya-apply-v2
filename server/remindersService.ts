@@ -567,8 +567,32 @@ export async function handleSendDueReminders(
         text: built.text,
       });
 
+      const distinctOppIds = Array.from(oppMap.keys());
+      const distinctTitles = Array.from(oppMap.values()).map((r) => r.title);
+      const attemptId = `att_${Date.now()}_${generateToken().slice(0, 8)}`;
+
       if (!sendResult.ok) {
         failures.push({ userId, error: sendResult.message });
+        await client.query(
+          `UPDATE scheduled_reminders
+           SET failed_at = NOW(), last_error = $1, updated_at = NOW()
+           WHERE id = ANY($2::text[])`,
+          [sendResult.message.slice(0, 1000), allRowIds]
+        );
+        await client.query(
+          `INSERT INTO reminder_attempts
+            (id, user_id, recipient_email, opportunity_ids, reminder_ids, opportunity_titles, status, error, attempted_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, 'failed', $7, NOW())`,
+          [
+            attemptId,
+            userId,
+            userRows[0].email.slice(0, 200),
+            JSON.stringify(distinctOppIds),
+            JSON.stringify(allRowIds),
+            JSON.stringify(distinctTitles),
+            sendResult.message.slice(0, 1000),
+          ]
+        );
         if (sendResult.isAuthError) {
           await client.query('COMMIT');
           return {
@@ -594,9 +618,23 @@ export async function handleSendDueReminders(
 
       await client.query(
         `UPDATE scheduled_reminders
-         SET sent_at = NOW(), updated_at = NOW()
+         SET sent_at = NOW(), failed_at = NULL, last_error = NULL, updated_at = NOW()
          WHERE id = ANY($1::text[])`,
         [allRowIds]
+      );
+
+      await client.query(
+        `INSERT INTO reminder_attempts
+          (id, user_id, recipient_email, opportunity_ids, reminder_ids, opportunity_titles, status, error, attempted_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, 'sent', NULL, NOW())`,
+        [
+          attemptId,
+          userId,
+          userRows[0].email.slice(0, 200),
+          JSON.stringify(distinctOppIds),
+          JSON.stringify(allRowIds),
+          JSON.stringify(distinctTitles),
+        ]
       );
 
       emailsSent += 1;

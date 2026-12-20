@@ -29,6 +29,7 @@ export interface UserProfile {
   cgpaScale?: '5.0' | '4.0' | string;
   graduationYear?: string;
   is_admin?: boolean;
+  lastActiveAt?: string | null;
 }
 
 export type EligibilityOverrideValue = 'meets' | 'does_not_meet';
@@ -111,5 +112,125 @@ export interface ExtractApiResponse {
   provider?: 'groq' | 'gemini';
   model?: string;
   rawResponse?: string;
+  durationMs?: number;
   loggedByServer?: boolean;
+}
+
+export type FeedbackType = 'bug' | 'complaint' | 'idea' | 'question';
+export type FeedbackStatus = 'new' | 'in_progress' | 'resolved';
+
+export interface FeedbackItem {
+  id: string;
+  userId: string;
+  email: string;
+  type: FeedbackType;
+  message: string;
+  screenshotDataUrl?: string | null;
+  canContact: boolean;
+  page: string;
+  device: string;
+  appVersion: string;
+  status: FeedbackStatus;
+  adminNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminOverviewMetrics {
+  totalUsers: number;
+  newUsersToday: number;
+  newUsersThisWeek: number;
+  usersWithTwoPlusOpps: number;
+  totalOpportunities: number;
+  iveAppliedTaps: number;
+  readsToday: number;
+  readSuccessRate: number | null;
+  remindersSentThisWeek: number;
+  remindersFailedThisWeek: number;
+}
+
+export interface AdminUserRow {
+  userId: string;
+  fullName: string;
+  email: string;
+  createdAt: string | null;
+  lastActiveAt: string | null;
+  opportunitiesCount: number;
+  onboarded: boolean;
+  remindersEnabled: boolean;
+}
+
+export interface AdminAiFailureGroup {
+  reason: string;
+  count: number;
+}
+
+export interface AdminAiProviderBreakdown {
+  provider: string;
+  model: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  successRate: number | null;
+  averageReadTimeMs: number | null;
+}
+
+export interface AdminFailedReadItem {
+  id: string;
+  userId: string;
+  inputType: SourceType;
+  provider: string;
+  model: string;
+  error: string;
+  createdAt: string;
+  rawInput: string | null;
+  durationMs: number | null;
+}
+
+export interface AdminAiHealthData {
+  totalReads: number;
+  succeededReads: number;
+  failedReadsCount: number;
+  successRate: number | null;
+  averageReadTimeMs: number | null;
+  failuresByReason: AdminAiFailureGroup[];
+  providerModelBreakdown: AdminAiProviderBreakdown[];
+  failedReads: AdminFailedReadItem[];
+}
+
+export type AdminReminderStatus = 'scheduled' | 'sent' | 'failed' | 'cancelled';
+
+export interface AdminReminderItem {
+  id: string;
+  userId: string;
+  userEmail: string;
+  opportunityId: string;
+  opportunityTitle: string;
+  kind: string;
+  status: AdminReminderStatus;
+  scheduledAt: string;
+  timestamp: string;
+  error?: string | null;
+}
+
+export interface AdminRemindersData {
+  dbConfigured: boolean;
+  dbReachable: boolean;
+  counts: {
+    scheduled: number;
+    sent: number;
+    failed: number;
+    cancelled: number;
+  };
+  items: AdminReminderItem[];
+}
+
+export interface AdminDashboardData {
+  generatedAt: string;
+  timezone: string;
+  overview: AdminOverviewMetrics;
+  users: AdminUserRow[];
+  aiHealth: AdminAiHealthData;
+  reminders: AdminRemindersData;
+  feedback: FeedbackItem[];
 }

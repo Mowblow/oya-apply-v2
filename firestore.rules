@@ -28,6 +28,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.is_admin == true;
+    }
+
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
@@ -76,6 +82,7 @@ service cloud.firestore {
           'cgpaScale',
           'graduationYear',
           'is_admin',
+          'lastActiveAt',
           'createdAt',
           'updatedAt'
         ])
@@ -98,6 +105,7 @@ service cloud.firestore {
         && optStr(data, 'cgpaScale', 10)
         && optStr(data, 'graduationYear', 10)
         && optBool(data, 'is_admin')
+        && optTimestampOrNull(data, 'lastActiveAt')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -153,24 +161,60 @@ service cloud.firestore {
 
     function isValidExtractionLog(data) {
       return data.keys().hasAll(['userId', 'inputType', 'model', 'rawResponse', 'createdAt'])
-        && data.keys().hasOnly(['userId', 'inputType', 'model', 'rawResponse', 'error', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'inputType', 'model', 'rawResponse', 'rawInput', 'durationMs', 'error', 'createdAt'])
         && data.userId is string
         && isValidId(data.userId)
         && data.userId == request.auth.uid
         && data.inputType in ['text', 'link', 'screenshot']
         && data.model is string && data.model.size() >= 1 && data.model.size() <= 100
         && data.rawResponse is string && data.rawResponse.size() <= 20000
+        && optStrOrNull(data, 'rawInput', 15000)
+        && (!('durationMs' in data) || data.durationMs == null || (data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 600000))
         && optStrOrNull(data, 'error', 2000)
         && data.createdAt is timestamp;
     }
 
+    function isValidFeedback(data) {
+      return data.keys().hasAll(['userId', 'email', 'type', 'message', 'canContact', 'page', 'device', 'appVersion', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId',
+          'email',
+          'type',
+          'message',
+          'screenshotDataUrl',
+          'canContact',
+          'page',
+          'device',
+          'appVersion',
+          'status',
+          'adminNote',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.email is string && data.email.size() <= 200
+        && data.type in ['bug', 'complaint', 'idea', 'question']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && optStrOrNull(data, 'screenshotDataUrl', 450000)
+        && data.canContact is bool
+        && data.page is string && data.page.size() >= 1 && data.page.size() <= 200
+        && data.device is string && data.device.size() >= 1 && data.device.size() <= 300
+        && data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 40
+        && data.status in ['new', 'in_progress', 'resolved']
+        && optStrOrNull(data, 'adminNote', 2000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{uid} {
-      allow get: if isValidId(uid) && isOwner(uid) && (resource == null || existing().userId == request.auth.uid);
-      allow list: if false;
+      allow get: if isValidId(uid) && ((isOwner(uid) && (resource == null || existing().userId == request.auth.uid)) || isAdmin());
+      allow list: if isAdmin();
       allow create: if isVerifiedUser()
         && isValidId(uid)
         && isOwner(uid)
         && !('is_admin' in incoming())
+        && !('lastActiveAt' in incoming())
         && isValidUserProfile(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -182,30 +226,36 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName',
-          'firstName',
-          'email',
-          'timezone',
-          'remindersEnabled',
-          'onboarded',
-          'nationality',
-          'countryOfResidence',
-          'educationLevel',
-          'institution',
-          'course',
-          'level',
-          'cgpa',
-          'cgpaScale',
-          'graduationYear',
-          'updatedAt'
-        ]);
+        && (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastActiveAt', 'updatedAt'])
+            && incoming().lastActiveAt == request.time
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName',
+            'firstName',
+            'email',
+            'timezone',
+            'remindersEnabled',
+            'onboarded',
+            'nationality',
+            'countryOfResidence',
+            'educationLevel',
+            'institution',
+            'course',
+            'level',
+            'cgpa',
+            'cgpaScale',
+            'graduationYear',
+            'updatedAt'
+          ])
+        );
       allow delete: if isVerifiedUser() && isValidId(uid) && isOwner(uid) && isResourceOwner();
     }
 
     match /opportunities/{opportunityId} {
-      allow get: if isValidId(opportunityId) && isResourceOwner();
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(opportunityId) && (isResourceOwner() || isAdmin());
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
       allow create: if isVerifiedUser()
         && isValidId(opportunityId)
         && isValidOpportunity(incoming())
@@ -253,8 +303,8 @@ service cloud.firestore {
     }
 
     match /reminders/{reminderId} {
-      allow get: if isValidId(reminderId) && isResourceOwner();
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(reminderId) && (isResourceOwner() || isAdmin());
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
       allow create: if isVerifiedUser()
         && isValidId(reminderId)
         && isValidReminder(incoming(), reminderId)
@@ -279,13 +329,41 @@ service cloud.firestore {
     }
 
     match /extractionLogs/{logId} {
-      allow get: if isValidId(logId) && isResourceOwner();
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow get: if isValidId(logId) && (isResourceOwner() || isAdmin());
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
       allow create: if isVerifiedUser()
         && isValidId(logId)
         && isValidExtractionLog(incoming())
         && incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    match /feedback/{feedbackId} {
+      allow get: if isValidId(feedbackId) && (isResourceOwner() || isAdmin());
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(feedbackId)
+        && isValidFeedback(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'new'
+        && !('adminNote' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(feedbackId)
+        && isValidFeedback(incoming())
+        && incoming().userId == existing().userId
+        && incoming().email == existing().email
+        && incoming().type == existing().type
+        && incoming().message == existing().message
+        && incoming().canContact == existing().canContact
+        && incoming().page == existing().page
+        && incoming().device == existing().device
+        && incoming().appVersion == existing().appVersion
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+      allow delete: if false;
     }
   }
 }

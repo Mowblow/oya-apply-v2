@@ -480,6 +480,8 @@ async function writeExtractionLogViaRest(params: {
   inputType: SourceType;
   model: string;
   rawResponse: string;
+  rawInput?: string | null;
+  durationMs?: number | null;
   error: string | null;
 }): Promise<boolean> {
   const cfg = getFirebaseConfig();
@@ -495,6 +497,12 @@ async function writeExtractionLogViaRest(params: {
     rawResponse: { stringValue: params.rawResponse.slice(0, 19000) },
     error: params.error ? { stringValue: params.error.slice(0, 1900) } : { nullValue: null },
   };
+  if (typeof params.rawInput === 'string') {
+    fields.rawInput = { stringValue: params.rawInput.slice(0, 14500) };
+  }
+  if (typeof params.durationMs === 'number' && Number.isFinite(params.durationMs) && params.durationMs >= 0) {
+    fields.durationMs = { integerValue: String(Math.min(600000, Math.round(params.durationMs))) };
+  }
 
   try {
     const res = await fetch(url, {
@@ -539,6 +547,7 @@ export async function handleExtractRequest(
   body: ExtractRequestBody,
   authHeader?: string
 ): Promise<{ status: number; payload: ExtractApiResponse }> {
+  const startedAt = Date.now();
   const inputType: SourceType =
     body.inputType === 'link' || body.inputType === 'screenshot' ? body.inputType : 'text';
   const userTimezone = resolveValidTimezone(body.userTimezone, 'Africa/Lagos');
@@ -563,6 +572,12 @@ export async function handleExtractRequest(
 
   let textContent = (body.text || '').trim();
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+  const rawInputSummary =
+    inputType === 'link'
+      ? (body.url || '').trim().slice(0, 14500)
+      : inputType === 'screenshot'
+        ? `Screenshots (${images.length} image${images.length === 1 ? '' : 's'})`
+        : (body.text || '').trim().slice(0, 14500);
 
   let linkFetchMeta: string | null = null;
   if (inputType === 'link') {
@@ -591,6 +606,7 @@ export async function handleExtractRequest(
       readerLength: fetched.readerLength,
     });
     if (!fetched.ok || !fetched.text) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
       if (bearerToken && verifiedUid) {
         await writeExtractionLogViaRest({
           idToken: bearerToken,
@@ -598,6 +614,8 @@ export async function handleExtractRequest(
           inputType,
           model: `${initialLogModel}|${linkFetchMeta}`.slice(0, 100),
           rawResponse: '',
+          rawInput: rawInputSummary,
+          durationMs,
           error: fetched.error || 'Link fetch failed or too short.',
         });
       }
@@ -611,6 +629,7 @@ export async function handleExtractRequest(
           provider: initialProvider,
           model: initialLogModel,
           rawResponse: '',
+          durationMs,
         },
       };
     }
@@ -656,6 +675,7 @@ export async function handleExtractRequest(
         ok: false,
         status: 413,
       });
+      const durationMs = Math.max(0, Date.now() - startedAt);
       let loggedByServer = false;
       if (bearerToken && verifiedUid) {
         loggedByServer = await writeExtractionLogViaRest({
@@ -664,6 +684,8 @@ export async function handleExtractRequest(
           inputType,
           model: initialLogModel,
           rawResponse: '',
+          rawInput: rawInputSummary,
+          durationMs,
           error: errMsg,
         });
       }
@@ -675,6 +697,7 @@ export async function handleExtractRequest(
           error: errMsg,
           provider: initialProvider,
           model: initialLogModel,
+          durationMs,
           loggedByServer,
         },
       };
@@ -683,6 +706,7 @@ export async function handleExtractRequest(
 
   if (preferredProvider === 'groq' && !groqApiKey && !geminiApiKey) {
     const errMsg = 'GROQ_API_KEY is not configured on the server.';
+    const durationMs = Math.max(0, Date.now() - startedAt);
     logExtractionEvent({
       event: 'missing_key',
       inputType,
@@ -700,6 +724,8 @@ export async function handleExtractRequest(
         inputType,
         model: formatExtractionLogModel('groq', groqModel),
         rawResponse: '',
+        rawInput: rawInputSummary,
+        durationMs,
         error: errMsg,
       });
     }
@@ -711,6 +737,7 @@ export async function handleExtractRequest(
         error: errMsg,
         provider: 'groq',
         model: formatExtractionLogModel('groq', groqModel),
+        durationMs,
         loggedByServer,
       },
     };
@@ -721,6 +748,7 @@ export async function handleExtractRequest(
       inputType === 'screenshot'
         ? 'GEMINI_API_KEY is not configured on the server (required for screenshot reading).'
         : 'GEMINI_API_KEY is not configured on the server.';
+    const durationMs = Math.max(0, Date.now() - startedAt);
     logExtractionEvent({
       event: 'missing_key',
       inputType,
@@ -738,6 +766,8 @@ export async function handleExtractRequest(
         inputType,
         model: formatExtractionLogModel('gemini', GEMINI_MODEL),
         rawResponse: '',
+        rawInput: rawInputSummary,
+        durationMs,
         error: errMsg,
       });
     }
@@ -749,6 +779,7 @@ export async function handleExtractRequest(
         error: errMsg,
         provider: 'gemini',
         model: formatExtractionLogModel('gemini', GEMINI_MODEL),
+        durationMs,
         loggedByServer,
       },
     };
@@ -930,6 +961,7 @@ export async function handleExtractRequest(
           }
         : classifyExtractionError(result.error);
 
+    const durationMs = Math.max(0, Date.now() - startedAt);
     let loggedByServer = false;
     if (bearerToken && verifiedUid) {
       loggedByServer = await writeExtractionLogViaRest({
@@ -938,6 +970,8 @@ export async function handleExtractRequest(
         inputType,
         model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
         rawResponse: result.rawResponse,
+        rawInput: rawInputSummary,
+        durationMs,
         error: classified.logError,
       });
     }
@@ -950,6 +984,7 @@ export async function handleExtractRequest(
         provider: result.provider,
         model: logModel,
         rawResponse: result.rawResponse.slice(0, 19000),
+        durationMs,
         loggedByServer,
       },
     };
@@ -1026,6 +1061,7 @@ export async function handleExtractRequest(
     missing: Array.isArray(parsed.missing) ? parsed.missing.map(String) : [],
   };
 
+  const durationMs = Math.max(0, Date.now() - startedAt);
   let loggedByServer = false;
   if (bearerToken && verifiedUid) {
     loggedByServer = await writeExtractionLogViaRest({
@@ -1034,6 +1070,8 @@ export async function handleExtractRequest(
       inputType,
       model: linkFetchMeta ? `${logModel}|${linkFetchMeta}`.slice(0, 100) : logModel,
       rawResponse,
+      rawInput: rawInputSummary,
+      durationMs,
       error: null,
     });
   }
@@ -1049,6 +1087,7 @@ export async function handleExtractRequest(
       provider: result.provider,
       model: logModel,
       rawResponse: rawResponse.slice(0, 19000),
+      durationMs,
       loggedByServer,
     },
   };

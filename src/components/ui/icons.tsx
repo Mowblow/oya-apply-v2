@@ -178,5 +178,25 @@ export function DownloadIcon(props: IconProps) {
   );
 }
 
+export function FeedbackIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M21 12a8 8 0 01-8 8H5l-2 2V12a8 8 0 0116 0z" />
+      <path d="M8.5 11.5h7M8.5 14.5h4.5" />
+    </svg>
+  );
+}
+
+export function AdminIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <rect x="3" y="4" width="7.5" height="7.5" rx="1.5" />
+      <rect x="13.5" y="4" width="7.5" height="7.5" rx="1.5" />
+      <rect x="3" y="14" width="7.5" height="6" rx="1.5" />
+      <rect x="13.5" y="14" width="7.5" height="6" rx="1.5" />
+    </svg>
+  );
+}
+
 
 
