@@ -91,7 +91,7 @@ export function determineTimerCadence(
     const dlMs = Date.parse(iso);
     if (Number.isNaN(dlMs)) continue;
     const diff = dlMs - nowMs;
-    if (diff > 0 && diff <= DAY_MS) {
+    if (diff > 0 && diff <= SEVEN_DAYS_MS) {
       return 'second';
     }
   }
@@ -115,7 +115,7 @@ export function hasActiveCountdownWithinWeek(
 /**
  * Single shared page-level live clock.
  * - Uses one shared interval across the whole page.
- * - Ticks every second when any deadline is within its last 24 hours; otherwise every minute.
+ * - Ticks every second when any deadline is 7 days or less away; otherwise every minute.
  * - Automatically pauses while document.hidden is true and refreshes immediately when visible again.
  */
 export function useLiveNow(deadlineIsos: Array<string | null | undefined>): string {

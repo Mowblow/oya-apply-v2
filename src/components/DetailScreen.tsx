@@ -71,11 +71,12 @@ function buildHeroAriaLabel(countdown: CountdownDisplay, closedDateLabel: string
   if (countdown.kind === 'days') {
     return countdown.liveText;
   }
-  if (countdown.kind === 'soon' && countdown.parts && countdown.parts.length === 3) {
+  if (countdown.kind === 'soon' && countdown.parts && countdown.parts.length >= 4) {
     const d = Number(countdown.parts[0].num);
     const h = Number(countdown.parts[1].num);
     const m = Number(countdown.parts[2].num);
-    return `${d} ${d === 1 ? 'day' : 'days'} ${h} ${h === 1 ? 'hour' : 'hours'} ${m} ${m === 1 ? 'minute' : 'minutes'} left`;
+    const s = Number(countdown.parts[3].num);
+    return `${d} ${d === 1 ? 'day' : 'days'} ${h} ${h === 1 ? 'hour' : 'hours'} ${m} ${m === 1 ? 'minute' : 'minutes'} ${s} ${s === 1 ? 'second' : 'seconds'} left`;
   }
   return countdown.liveText;
 }
@@ -478,10 +479,12 @@ export function DetailScreen({
                   <div
                     aria-live="off"
                     aria-label={buildHeroAriaLabel(countdown, closedDateLabel)}
-                    className={`flex flex-wrap items-baseline gap-x-[0.22em] gap-y-1 font-heading font-extrabold leading-[0.95] tracking-[-2px] tabular-nums ${
-                      countdown.kind === 'hours'
-                        ? 'text-[clamp(48px,7.2vw,108px)]'
-                        : 'text-[clamp(56px,8vw,120px)]'
+                    className={`flex items-baseline font-heading font-extrabold leading-[0.95] tabular-nums ${
+                      countdown.kind === 'soon'
+                        ? 'flex-nowrap whitespace-nowrap gap-x-[0.2em] tracking-[-0.03em] text-[clamp(28px,7.8vw,96px)]'
+                        : countdown.kind === 'hours'
+                          ? 'flex-wrap gap-x-[0.22em] gap-y-1 tracking-[-2px] text-[clamp(36px,7.2vw,108px)]'
+                          : 'flex-wrap gap-x-[0.22em] gap-y-1 tracking-[-2px] text-[clamp(56px,8vw,120px)]'
                     }`}
                   >
                     {(countdown.parts || [{ num: countdown.value, unit: countdown.unit }]).map(

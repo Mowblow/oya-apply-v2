@@ -372,13 +372,14 @@ export function getCountdownDisplay(
     };
   }
 
-  // 7 days or less (and > 24 hours): "2d 14h 32m", updating every minute
+  // 7 days or less (and > 24 hours): "4d 8h 23m 41s", ticking every second
   if (diffMs <= SEVEN_DAYS_MS) {
-    const totalMinutes = Math.max(1, Math.floor(diffMs / MINUTE_MS));
-    const days = Math.floor(totalMinutes / (24 * 60));
-    const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
-    const mins = totalMinutes % 60;
-    const formatted = `${days}d ${hours}h ${mins}m`;
+    const totalSeconds = Math.max(0, Math.floor(diffMs / 1000));
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const mins = Math.floor((totalSeconds % 3600) / 60);
+    const secs = totalSeconds % 60;
+    const formatted = `${days}d ${hours}h ${mins}m ${secs}s`;
     return {
       kind: 'soon',
       value: formatted,
@@ -388,6 +389,7 @@ export function getCountdownDisplay(
         { num: String(days), unit: 'd' },
         { num: String(hours), unit: 'h' },
         { num: String(mins), unit: 'm' },
+        { num: String(secs), unit: 's' },
       ],
       isUrgent: false,
       isWithinThreeDays,

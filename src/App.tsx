@@ -35,6 +35,8 @@ import {
 } from './lib/remindersClient';
 import { buildDemoSeedData } from './lib/demoData';
 import { computeReminderSchedule, separateLegacyEligibilityAndDocs } from './lib/deadline';
+import { compressImageFileToJpeg } from './lib/imageUtils';
+import { buildAddDraftFieldsFromShare, consumePendingShareTarget } from './lib/pwa';
 import {
   applyThemeToDocument,
   getSystemPrefersDark,
@@ -98,15 +100,13 @@ export default function App() {
 
   const [addDraft, setAddDraft] = useState<AddDraftState>(() => {
     const params = new URLSearchParams(window.location.search);
-    const sharedText = params.get('text') || '';
-    const sharedUrl = params.get('url') || '';
-    if (sharedUrl && !sharedText) {
-      return { tab: 'link', text: '', url: sharedUrl, images: [] };
-    }
+    const fields = buildAddDraftFieldsFromShare({
+      title: params.get('title') || '',
+      text: params.get('text') || '',
+      url: params.get('url') || '',
+    });
     return {
-      tab: 'text',
-      text: [params.get('title'), sharedText, sharedUrl].filter(Boolean).join('\n'),
-      url: '',
+      ...fields,
       images: [],
     };
   });
@@ -287,12 +287,66 @@ export default function App() {
     }
   }, [isDemo, user, profile, opportunities, reminders]);
 
-  // Auto-open Add screen if shared content arrived via query params
+  // Auto-open Add screen if shared content arrived via query params or Web Share Target
   useEffect(() => {
+    if (!user && !isDemo) return;
     const params = new URLSearchParams(window.location.search);
-    if ((params.get('text') || params.get('url')) && (user || isDemo)) {
+    const hasQueryShare = Boolean(params.get('text') || params.get('url') || params.get('title'));
+    const hasSwShare = params.get('shared') === '1';
+
+    if (hasQueryShare) {
       setScreen('add');
     }
+
+    if (!hasSwShare) return;
+
+    let cancelled = false;
+    void (async () => {
+      const pending = await consumePendingShareTarget();
+      if (cancelled || !pending) return;
+
+      const fields = buildAddDraftFieldsFromShare({
+        title: pending.title,
+        text: pending.text,
+        url: pending.url,
+      });
+
+      const compressedImages: AddDraftState['images'] = [];
+      for (const file of pending.files.slice(0, 3)) {
+        try {
+          const item = await compressImageFileToJpeg(file, {
+            maxLongSide: 1600,
+            quality: 0.8,
+          });
+          compressedImages.push(item);
+        } catch {
+          // Skip invalid or unreadable shared image file
+        }
+      }
+
+      if (cancelled) return;
+      if (fields.text || fields.url || compressedImages.length > 0) {
+        setAddDraft({
+          tab: compressedImages.length > 0 && !fields.text && !fields.url ? 'screenshot' : fields.tab,
+          text: fields.text,
+          url: fields.url,
+          images: compressedImages,
+        });
+        setScreen('add');
+      }
+
+      try {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('shared');
+        window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+      } catch {
+        // Ignore history errors
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [user, isDemo]);
 
   const handleGoogleSignIn = async () => {

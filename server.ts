@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { extractBearerToken, verifyFirebaseUser } from './server/authVerify.ts';
 import { handleExtractRequest, type ExtractRequestBody } from './server/extract.ts';
@@ -25,6 +26,20 @@ async function startServer() {
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: false }));
+
+  // Fallback for Share Target POST when service worker is not yet controlling
+  app.post('/share', (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title : '';
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    const params = new URLSearchParams();
+    if (title) params.set('title', title);
+    if (text) params.set('text', text);
+    if (url) params.set('url', url);
+    const qs = params.toString();
+    res.redirect(303, qs ? `/tracker?${qs}` : '/tracker');
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -166,9 +181,33 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const rawIndexHtml = fs.existsSync(indexHtmlPath)
+      ? fs.readFileSync(indexHtmlPath, 'utf8')
+      : '';
+
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res) => {
+      if (!rawIndexHtml) {
+        res.sendFile(indexHtmlPath);
+        return;
+      }
+      const configuredBase = process.env.APP_URL?.trim().replace(/\/+$/, '');
+      const origin = configuredBase || resolveRequestOrigin(req);
+      const html = rawIndexHtml
+        .replace(
+          '<meta property="og:url" content="/" />',
+          `<meta property="og:url" content="${origin}/" />`
+        )
+        .replace(
+          '<meta property="og:image" content="/og-image.png" />',
+          `<meta property="og:image" content="${origin}/og-image.png" />`
+        )
+        .replace(
+          '<meta name="twitter:image" content="/og-image.png" />',
+          `<meta name="twitter:image" content="${origin}/og-image.png" />`
+        );
+      res.type('html').send(html);
     });
   } else {
     const { createServer: createViteServer } = await import('vite');

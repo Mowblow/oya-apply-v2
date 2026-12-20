@@ -8,7 +8,7 @@ import type {
 import { ChevronDownIcon, PlusIcon } from './icons';
 
 const fieldControlClasses =
-  'w-full min-h-[52px] rounded-[12px] border-[1.5px] border-[var(--borderStrong)] bg-[var(--bg)] px-[14px] text-[17px] text-[var(--text)] placeholder:text-[var(--muted)] disabled:bg-[var(--surface)] disabled:text-[var(--muted)]';
+  'w-full min-w-0 max-w-full min-h-[52px] rounded-[12px] border-[1.5px] border-[var(--borderStrong)] bg-[var(--bg)] px-[14px] text-[17px] text-[var(--text)] placeholder:text-[var(--muted)] disabled:bg-[var(--surface)] disabled:text-[var(--muted)]';
 
 export const fieldBaseClasses = `${fieldControlClasses} read-only:bg-[var(--surface)] read-only:text-[var(--muted)]`;
 
@@ -19,7 +19,7 @@ export function FieldGroup({
   children: ReactNode;
   className?: string;
 }) {
-  return <div className={`flex flex-col gap-2 ${className}`.trim()}>{children}</div>;
+  return <div className={`flex min-w-0 flex-col gap-2 ${className}`.trim()}>{children}</div>;
 }
 
 export function FieldLabel({ className = '', ...props }: LabelHTMLAttributes<HTMLLabelElement>) {

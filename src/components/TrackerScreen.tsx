@@ -5,6 +5,7 @@ import {
   groupOpportunities,
 } from '../lib/deadline';
 import { useLiveNow } from '../lib/useLiveNow';
+import { usePWAInstall } from '../lib/pwa';
 import type { EffectiveTheme } from '../lib/theme';
 import { deriveFirstName } from '../lib/timezones';
 import type { Opportunity, OpportunityCategory, UserProfile } from '../types';
@@ -15,8 +16,11 @@ import {
   CardTitle,
   ChevronRightIcon,
   CountdownTile,
+  DownloadIcon,
   FilterChip as ChipButton,
   PageHeading,
+  ShareIcon,
+  XIcon,
   type CountdownTileState,
 } from './ui';
 
@@ -66,6 +70,13 @@ export function TrackerScreen({
 }: TrackerScreenProps) {
   const tz = profile?.timezone || 'Africa/Lagos';
   const nowIso = useLiveNow(opportunities.map((o) => (o.status === 'saved' ? o.deadlineAt : null)));
+  const {
+    showChromeBanner,
+    showIOSBanner,
+    triggerInstall,
+    dismissChromeBanner,
+    dismissIOSBanner,
+  } = usePWAInstall();
   const firstName =
     profile?.firstName?.trim() ||
     deriveFirstName(profile?.fullName, profile?.email);
@@ -128,6 +139,71 @@ export function TrackerScreen({
           {isDemo && <span className="whitespace-nowrap"> · Sample mode</span>}
         </p>
       </section>
+
+      {/* Install banners (Tracker tab only) */}
+      {activeTab === 'tracker' && showChromeBanner && (
+        <section
+          aria-label="Install Oya Apply"
+          className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--border)] bg-[var(--card)] px-4 py-3.5"
+        >
+          <div className="flex min-w-0 flex-[1_1_240px] items-center gap-3">
+            <span
+              aria-hidden="true"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[#246eb9]/12 text-[var(--primary)]"
+            >
+              <DownloadIcon className="h-5 w-5" />
+            </span>
+            <div className="min-w-0">
+              <p className="m-0 text-[16px] font-bold leading-[1.3] text-[var(--text)]">
+                Install Oya Apply
+              </p>
+              <p className="m-0 text-[14px] leading-[1.35] text-[var(--muted)]">
+                Open straight from your home screen and share WhatsApp posts faster.
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant="secondary"
+              onClick={dismissChromeBanner}
+              className="!min-h-[44px] !px-4 !text-[15px]"
+            >
+              Not now
+            </Button>
+            <Button
+              variant="primary"
+              onClick={() => void triggerInstall()}
+              className="!min-h-[44px] !px-4 !text-[15px]"
+            >
+              Install
+            </Button>
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'tracker' && showIOSBanner && (
+        <section
+          aria-label="Add Oya Apply to home screen"
+          className="mt-5 flex items-start justify-between gap-3 rounded-[18px] border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5"
+        >
+          <div className="flex min-w-0 items-start gap-2.5 text-[15px] leading-[1.45] text-[var(--text)]">
+            <ShareIcon className="mt-0.5 h-5 w-5 shrink-0 text-[var(--primary)]" />
+            <p className="m-0">
+              Add Oya Apply to your home screen: tap{' '}
+              <strong className="font-bold">Share</strong>, then{' '}
+              <strong className="font-bold">Add to Home Screen</strong>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={dismissIOSBanner}
+            aria-label="Dismiss home screen tip"
+            className="-mr-1.5 -mt-1 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] text-[var(--muted)] transition-colors hover:bg-[var(--card)] hover:text-[var(--text)]"
+          >
+            <XIcon className="h-[18px] w-[18px]" />
+          </button>
+        </section>
+      )}
 
       {/* Filter chips */}
       <div
@@ -329,10 +405,10 @@ function OpportunityRow({
     tileState = 'urgent';
     tileValue = countdown.value;
     tileLabel = 'left';
-  } else if (countdown.kind === 'soon' && countdown.parts && countdown.parts.length >= 3) {
+  } else if (countdown.kind === 'soon' && countdown.parts && countdown.parts.length >= 4) {
     tileState = countdown.isWithinThreeDays ? 'urgent' : 'normal';
     tileValue = `${countdown.parts[0].num}d ${countdown.parts[1].num}h`;
-    tileLabel = `${countdown.parts[2].num}m left`;
+    tileLabel = `${countdown.parts[2].num}m ${countdown.parts[3].num}s`;
   } else if (countdown.kind === 'days') {
     tileState = 'normal';
     tileValue = countdown.value;

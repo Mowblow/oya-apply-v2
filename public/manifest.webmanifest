@@ -1,0 +1,47 @@
+{
+  "id": "/tracker",
+  "name": "Oya Apply",
+  "short_name": "Oya Apply",
+  "description": "Paste any scholarship, internship or job post. Oya Apply finds the deadline, checks if you qualify and reminds you before it closes.",
+  "start_url": "/tracker",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#246eb9",
+  "background_color": "#fdfffc",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "files",
+          "accept": ["image/*", ".png", ".jpg", ".jpeg", ".webp"]
+        }
+      ]
+    }
+  }
+}

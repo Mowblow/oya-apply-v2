@@ -112,30 +112,32 @@ test('getCountdownDisplay formats >7d, <=7d, last 24h (orange), and Closed accur
   assert.equal(lastDay.isUrgent, true);
   assert.equal(lastDay.isWithinThreeDays, true);
 
-  // 2d 14h 32m: <= 3 days -> isWithinThreeDays true, isUrgent false
+  // 2d 14h 32m 15s: <= 7 days -> includes seconds; <= 3 days -> isWithinThreeDays true, isUrgent false
   const underWeek = getCountdownDisplay(
-    '2026-12-17T04:32:00.000Z',
+    '2026-12-17T04:32:15.000Z',
     'Africa/Lagos',
     '2026-12-14T14:00:00.000Z'
   );
   assert.equal(underWeek.kind, 'soon');
-  assert.equal(underWeek.liveText, '2d 14h 32m');
+  assert.equal(underWeek.liveText, '2d 14h 32m 15s');
   assert.deepEqual(underWeek.parts, [
     { num: '2', unit: 'd' },
     { num: '14', unit: 'h' },
     { num: '32', unit: 'm' },
+    { num: '15', unit: 's' },
   ]);
   assert.equal(underWeek.isUrgent, false);
   assert.equal(underWeek.isWithinThreeDays, true);
 
-  // 5 days left: > 3 days -> neither urgent nor within 3 days
-  const fiveDays = getCountdownDisplay(
-    '2026-12-19T14:00:00.000Z',
+  // 4d 8h 23m 41s: <= 7 days -> shows seconds, > 3 days -> isWithinThreeDays false
+  const fourDays = getCountdownDisplay(
+    '2026-12-18T22:23:41.000Z',
     'Africa/Lagos',
     '2026-12-14T14:00:00.000Z'
   );
-  assert.equal(fiveDays.kind, 'soon');
-  assert.equal(fiveDays.isWithinThreeDays, false);
+  assert.equal(fourDays.kind, 'soon');
+  assert.equal(fourDays.liveText, '4d 8h 23m 41s');
+  assert.equal(fourDays.isWithinThreeDays, false);
 
   // More than 7 days: "23 days left"
   const overWeek = getCountdownDisplay(
@@ -165,10 +167,12 @@ test('getCountdownDisplay formats >7d, <=7d, last 24h (orange), and Closed accur
   assert.equal(missing.liveText, 'No date');
 });
 
-test('determineTimerCadence uses 1s only when a deadline is within last 24h', () => {
+test('determineTimerCadence uses 1s when any active deadline is <= 7 days away and 1m otherwise', () => {
   const now = Date.parse('2026-12-15T12:00:00.000Z');
   assert.equal(determineTimerCadence(['2026-12-15T20:00:00.000Z'], now), 'second');
-  assert.equal(determineTimerCadence(['2026-12-18T12:00:00.000Z'], now), 'minute');
+  assert.equal(determineTimerCadence(['2026-12-18T12:00:00.000Z'], now), 'second');
+  assert.equal(determineTimerCadence(['2026-12-22T12:00:00.000Z'], now), 'second');
+  assert.equal(determineTimerCadence(['2026-12-23T12:00:00.000Z'], now), 'minute');
   assert.equal(determineTimerCadence(['2026-12-14T12:00:00.000Z', null], now), 'minute');
 });
 

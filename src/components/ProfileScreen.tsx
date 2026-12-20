@@ -14,6 +14,7 @@ import {
   Input,
   PageHeading,
   Select,
+  ShareIcon,
 } from './ui';
 
 interface ProfileScreenProps {
@@ -108,6 +109,7 @@ export function ProfileScreen({
   const [error, setError] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (!focusField) return;
@@ -194,6 +196,53 @@ export function ProfileScreen({
       setError(err instanceof Error ? err.message : 'Could not delete your account right now.');
       setDeleteDialogOpen(false);
       setDeleting(false);
+    }
+  };
+
+  const handleShareApp = async () => {
+    const shareUrl = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareData = {
+      title: 'Oya Apply: less saving, more applying',
+      text: 'Paste any scholarship, internship or job post. Oya Apply finds the deadline, checks if you qualify and reminds you before it closes.',
+      url: shareUrl,
+    };
+
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        await navigator.share(shareData);
+        return;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        setShareFeedback('Link copied');
+        window.setTimeout(() => setShareFeedback(null), 3000);
+        return;
+      }
+    } catch {
+      // Fall through to legacy copy
+    }
+
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setShareFeedback('Link copied');
+      window.setTimeout(() => setShareFeedback(null), 3000);
+    } catch {
+      setShareFeedback('Copy link: ' + shareUrl);
     }
   };
 
@@ -575,6 +624,26 @@ export function ProfileScreen({
           </Button>
         </div>
       </form>
+
+      <Card aria-labelledby="prof-share-heading" className="mt-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0 flex-[1_1_260px]">
+            <CardTitle id="prof-share-heading">Share Oya Apply</CardTitle>
+            <p className="m-0 mt-1 text-[15px] leading-[1.4] text-[var(--muted)]">
+              Know someone still bookmarking deadlines in WhatsApp chats? Send them a link.
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() => void handleShareApp()}
+            className="h-[52px] w-full min-[640px]:w-auto min-[640px]:min-w-[200px]"
+          >
+            <ShareIcon className="h-5 w-5 shrink-0" />
+            <span>{shareFeedback || 'Share Oya Apply'}</span>
+          </Button>
+        </div>
+      </Card>
 
       <Card aria-labelledby="prof-account-heading" className="mt-[40px]">
         <CardTitle id="prof-account-heading">Account</CardTitle>

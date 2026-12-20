@@ -87,6 +87,30 @@ html.dark,
     font-family: var(--font-body);
   }
 
+  input[type="date"],
+  input[type="time"] {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    -webkit-appearance: none;
+    appearance: none;
+    min-height: 52px;
+    padding: 0 14px;
+    border: 1.5px solid var(--borderStrong);
+    border-radius: 12px;
+    background-color: var(--bg);
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1.5;
+  }
+
+  input[type="date"]::-webkit-date-and-time-value,
+  input[type="time"]::-webkit-date-and-time-value {
+    text-align: left;
+  }
+
   :where(a, button, input, select, textarea, [tabindex]):focus-visible {
     outline: 2px solid var(--text);
     outline-offset: 2px;
