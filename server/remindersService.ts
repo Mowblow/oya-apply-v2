@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { DateTime } from 'luxon';
 import { computeReminderSchedule, resolveValidTimezone } from '../src/lib/deadline.ts';
-import { getFirebaseConfig, type VerifiedFirebaseUser } from './authVerify.ts';
+import {
+  checkUserAdminInFirestore,
+  getFirebaseConfig,
+  type VerifiedFirebaseUser,
+} from './authVerify.ts';
 import { buildActionPageHtml, buildReminderEmail, type EmailOpportunityItem } from './emailTemplate.ts';
 import {
   getGmailSmtpConfig,
@@ -666,27 +670,8 @@ export async function isUserAdminInFirestore(
   idToken: string | undefined,
   uid: string
 ): Promise<boolean> {
-  if (!idToken || !uid) return false;
-  const cfg = getFirebaseConfig();
-  if (!cfg || !cfg.projectId || !cfg.firestoreDatabaseId) return false;
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-    });
-    if (!res.ok) return false;
-    const data = (await res.json()) as {
-      fields?: {
-        is_admin?: { booleanValue?: boolean };
-      };
-    };
-    return data.fields?.is_admin?.booleanValue === true;
-  } catch {
-    return false;
-  }
+  const res = await checkUserAdminInFirestore(idToken, uid);
+  return res.ok;
 }
 
 export function validateTestReminderAccess(params: {

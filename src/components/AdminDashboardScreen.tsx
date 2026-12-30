@@ -34,7 +34,7 @@ interface AdminDashboardScreenProps {
   onNavigate: (nav: 'tracker' | 'applied' | 'profile') => void;
   onOpenAdd: () => void;
   getIdToken: () => Promise<string | null>;
-  onUnauthorized: () => void;
+  onAccessDenied: (reason: string, message: string) => void;
 }
 
 function escapeCsvCell(raw: string): string {
@@ -118,7 +118,7 @@ export function AdminDashboardScreen({
   onNavigate,
   onOpenAdd,
   getIdToken,
-  onUnauthorized,
+  onAccessDenied,
 }: AdminDashboardScreenProps) {
   const tz = profile.timezone || 'Africa/Lagos';
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
@@ -158,7 +158,8 @@ export function AdminDashboardScreen({
     try {
       const token = await getIdToken();
       if (!token) {
-        onUnauthorized();
+        const msg = 'No Firebase ID token available.';
+        onAccessDenied('no_token', msg);
         return;
       }
       const res = await fetch(`/api/admin/dashboard?tz=${encodeURIComponent(tz)}`, {
@@ -167,17 +168,28 @@ export function AdminDashboardScreen({
           Authorization: `Bearer ${token}`,
         },
       });
-      if (res.status === 401 || res.status === 403) {
-        onUnauthorized();
-        return;
-      }
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         data?: AdminDashboardData;
+        reason?: string;
         message?: string;
       };
+      if (res.status === 401 || res.status === 403) {
+        const reason =
+          json.reason || (res.status === 401 ? 'invalid_token' : 'is_admin_missing_or_false');
+        const message = json.message || `HTTP ${res.status} from /api/admin/dashboard`;
+        if (reason === 'firestore_collection_forbidden') {
+          console.error(`[admin] Dashboard collection query refused (HTTP ${res.status}):`, message);
+          setError(message);
+          return;
+        }
+        onAccessDenied(reason, message);
+        return;
+      }
       if (!res.ok || !json.ok || !json.data) {
-        throw new Error(json.message || 'Could not load admin dashboard.');
+        const message = json.message || `Could not load admin dashboard (HTTP ${res.status}).`;
+        console.error(`[admin] Dashboard load error (HTTP ${res.status}):`, message);
+        throw new Error(message);
       }
       setData(json.data);
       if (json.data.feedback.length > 0 && !selectedFeedbackId) {
@@ -187,15 +199,14 @@ export function AdminDashboardScreen({
         setDraftNote(first.adminNote || '');
       }
     } catch (err) {
-      setError(
-        err instanceof Error && err.message
-          ? err.message
-          : 'Could not load admin metrics.'
-      );
+      const msg =
+        err instanceof Error && err.message ? err.message : 'Could not load admin metrics.';
+      console.error('[admin] Dashboard fetch failed:', msg);
+      setError(msg);
     } finally {
       setLoading(false);
     }
-  }, [getIdToken, onUnauthorized, selectedFeedbackId, tz]);
+  }, [getIdToken, onAccessDenied, selectedFeedbackId, tz]);
 
   useEffect(() => {
     void loadDashboard();
@@ -305,7 +316,7 @@ export function AdminDashboardScreen({
     try {
       const token = await getIdToken();
       if (!token) {
-        onUnauthorized();
+        onAccessDenied('no_token', 'No Firebase ID token available.');
         return;
       }
       const res = await fetch(
@@ -322,16 +333,20 @@ export function AdminDashboardScreen({
           }),
         }
       );
-      if (res.status === 401 || res.status === 403) {
-        onUnauthorized();
-        return;
-      }
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         status?: FeedbackStatus;
         adminNote?: string | null;
+        reason?: string;
         message?: string;
       };
+      if (res.status === 401 || res.status === 403) {
+        const reason =
+          json.reason || (res.status === 401 ? 'invalid_token' : 'is_admin_missing_or_false');
+        const message = json.message || `HTTP ${res.status} from /api/admin/feedback`;
+        onAccessDenied(reason, message);
+        return;
+      }
       if (!res.ok || !json.ok) {
         throw new Error(json.message || 'Could not save feedback update.');
       }

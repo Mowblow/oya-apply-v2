@@ -20,6 +20,7 @@ export type AppShellNavKey = 'tracker' | 'applied' | 'profile' | 'add' | 'admin'
 export const AppShellExtrasContext = createContext<{
   onOpenFeedback?: () => void;
   onOpenAdmin?: () => void;
+  isAdmin?: boolean;
 }>({});
 
 export interface AppShellProps {
@@ -78,7 +79,7 @@ export function AppShell({
   const extras = useContext(AppShellExtrasContext);
   const handleOpenFeedback = onOpenFeedback ?? extras.onOpenFeedback;
   const handleOpenAdmin = onOpenAdmin ?? extras.onOpenAdmin;
-  const isAdmin = profile?.is_admin === true;
+  const isAdmin = extras.isAdmin === true && Boolean(handleOpenAdmin);
   const isDark = effectiveTheme === 'dark';
   const navItems: Array<{
     key: 'tracker' | 'applied' | 'profile';

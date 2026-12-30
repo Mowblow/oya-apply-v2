@@ -52,10 +52,10 @@ test('Dirty Dozen security invariants are enforced in firestore.rules', () => {
   assert.match(rulesText, /incoming\(\)\.createdAt == request\.time/);
   assert.match(rulesText, /incoming\(\)\.lastActiveAt == request\.time/);
 
-  // 12: Secure list queries enforce resource.data.userId == request.auth.uid or isAdmin()
+  // 12: Secure list queries enforce isAdmin() or resource.data.userId == request.auth.uid
   assert.match(
     rulesText,
-    /allow list: if \(isSignedIn\(\) && existing\(\)\.userId == request\.auth\.uid\) \|\| isAdmin\(\);/
+    /allow list: if isAdmin\(\) \|\| \(isSignedIn\(\) && existing\(\)\.userId == request\.auth\.uid\);/
   );
 
   // 13: Clients can never create or update is_admin

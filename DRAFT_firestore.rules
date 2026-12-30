@@ -254,8 +254,8 @@ service cloud.firestore {
     }
 
     match /opportunities/{opportunityId} {
-      allow get: if isValidId(opportunityId) && (isResourceOwner() || isAdmin());
-      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      allow get: if isValidId(opportunityId) && (isAdmin() || isResourceOwner());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow create: if isVerifiedUser()
         && isValidId(opportunityId)
         && isValidOpportunity(incoming())
@@ -303,8 +303,8 @@ service cloud.firestore {
     }
 
     match /reminders/{reminderId} {
-      allow get: if isValidId(reminderId) && (isResourceOwner() || isAdmin());
-      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      allow get: if isValidId(reminderId) && (isAdmin() || isResourceOwner());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow create: if isVerifiedUser()
         && isValidId(reminderId)
         && isValidReminder(incoming(), reminderId)
@@ -329,8 +329,8 @@ service cloud.firestore {
     }
 
     match /extractionLogs/{logId} {
-      allow get: if isValidId(logId) && (isResourceOwner() || isAdmin());
-      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      allow get: if isValidId(logId) && (isAdmin() || isResourceOwner());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow create: if isVerifiedUser()
         && isValidId(logId)
         && isValidExtractionLog(incoming())
@@ -339,8 +339,8 @@ service cloud.firestore {
     }
 
     match /feedback/{feedbackId} {
-      allow get: if isValidId(feedbackId) && (isResourceOwner() || isAdmin());
-      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      allow get: if isValidId(feedbackId) && (isAdmin() || isResourceOwner());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
       allow create: if isVerifiedUser()
         && isValidId(feedbackId)
         && isValidFeedback(incoming())

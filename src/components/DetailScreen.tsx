@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useContext, useMemo, useState } from 'react';
 import { DateTime } from 'luxon';
 import {
   checkProfileEligibility,
@@ -20,7 +20,7 @@ import type {
   ReminderKind,
   UserProfile,
 } from '../types';
-import { AppShell } from './AppShell';
+import { AppShell, AppShellExtrasContext } from './AppShell';
 import {
   Button,
   Card,
@@ -108,7 +108,8 @@ export function DetailScreen({
     text: string;
   } | null>(null);
 
-  const isAdmin = profile?.is_admin === true;
+  const extras = useContext(AppShellExtrasContext);
+  const isAdmin = extras.isAdmin === true;
   const isApplied = opportunity.status === 'applied';
   const nowIso = useLiveNow(isApplied ? [] : [opportunity.deadlineAt]);
 

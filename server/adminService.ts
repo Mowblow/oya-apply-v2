@@ -1,25 +1,98 @@
-import { extractBearerToken, verifyFirebaseUser, type VerifiedFirebaseUser } from './authVerify.ts';
+import {
+  checkUserAdminInFirestore,
+  extractBearerToken,
+  verifyFirebaseUserDetailed,
+  type AdminCheckReason,
+  type FirestoreAdminDocResult,
+  type VerifiedFirebaseUser,
+  type VerifyTokenDetailedResult,
+} from './authVerify.ts';
 import { computeAdminDashboardData, filterAndSortReminders, type RawAdminExtractionLogDoc, type RawAdminFeedbackDoc, type RawAdminOppDoc, type RawAdminUserDoc } from './adminMetrics.ts';
 import { listFirestoreCollection, updateFeedbackDocViaRest } from './firestoreRest.ts';
 import { describeRemindersDbError, ensureRemindersSchema, getRemindersPoolResult, isRemindersDbConfigured } from './remindersDb.ts';
-import { isUserAdminInFirestore } from './remindersService.ts';
 import type { AdminReminderItem, AdminRemindersData, FeedbackStatus } from '../src/types.ts';
 
 export type AdminAuthResult =
   | { ok: true; user: VerifiedFirebaseUser; idToken: string }
-  | { ok: false; status: 401 | 403; message: string };
+  | {
+      ok: false;
+      status: 401 | 403 | 500;
+      reason: AdminCheckReason;
+      message: string;
+    };
 
-export async function requireAdminUser(authHeader: string | undefined): Promise<AdminAuthResult> {
+export interface AdminAuthDeps {
+  verifyToken?: (token: string) => Promise<VerifyTokenDetailedResult>;
+  checkAdminDoc?: (token: string, uid: string) => Promise<FirestoreAdminDocResult>;
+}
+
+export async function requireAdminUser(
+  authHeader: string | undefined,
+  deps?: AdminAuthDeps
+): Promise<AdminAuthResult> {
   const token = extractBearerToken(authHeader);
-  const user = token ? await verifyFirebaseUser(token) : null;
-  if (!token || !user) {
-    return { ok: false, status: 401, message: 'Sign in required.' };
+  if (!token) {
+    const message = 'No ID token provided in Authorization header.';
+    console.warn('[admin/auth] Refused (no_token):', message);
+    return { ok: false, status: 401, reason: 'no_token', message };
   }
-  const isAdmin = await isUserAdminInFirestore(token, user.uid);
-  if (!isAdmin) {
-    return { ok: false, status: 403, message: 'Admin access required.' };
+
+  const verifyFn = deps?.verifyToken ?? verifyFirebaseUserDetailed;
+  const verified = await verifyFn(token);
+  if (!verified.ok) {
+    console.warn(`[admin/auth] Refused (${verified.reason}):`, verified.message);
+    return {
+      ok: false,
+      status: verified.status,
+      reason: verified.reason,
+      message: verified.message,
+    };
   }
-  return { ok: true, user, idToken: token };
+
+  const checkDocFn = deps?.checkAdminDoc ?? checkUserAdminInFirestore;
+  const docCheck = await checkDocFn(token, verified.user.uid);
+  if (!docCheck.ok) {
+    console.warn(
+      `[admin/auth] Refused uid=${verified.user.uid} (${docCheck.reason}):`,
+      docCheck.message
+    );
+    return {
+      ok: false,
+      status: docCheck.status,
+      reason: docCheck.reason,
+      message: docCheck.message,
+    };
+  }
+
+  return { ok: true, user: verified.user, idToken: token };
+}
+
+export async function handleCheckAdminAccess(
+  authHeader: string | undefined,
+  deps?: AdminAuthDeps
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const authResult = await requireAdminUser(authHeader, deps);
+  if (!authResult.ok) {
+    return {
+      status: authResult.status,
+      payload: {
+        ok: false,
+        isAdmin: false,
+        reason: authResult.reason,
+        message: authResult.message,
+      },
+    };
+  }
+
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      isAdmin: true,
+      uid: authResult.user.uid,
+      email: authResult.user.email,
+    },
+  };
 }
 
 export function validateFeedbackPatchBody(
@@ -265,32 +338,76 @@ export async function fetchLast7DaysReminders(): Promise<AdminRemindersData> {
   }
 }
 
+async function listCollectionLabeled<T>(
+  collectionName: string,
+  idToken: string
+): Promise<T[]> {
+  try {
+    return (await listFirestoreCollection(collectionName, idToken)) as T[];
+  } catch (err) {
+    const status =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const tagged = new Error(
+      status === 403
+        ? `Admin check passed (is_admin: true), but Firestore denied listing "${collectionName}" (HTTP 403). Check that firestore.rules is deployed. (${baseMsg})`
+        : baseMsg
+    ) as Error & { status?: number; collectionName?: string };
+    tagged.status = status;
+    tagged.collectionName = collectionName;
+    throw tagged;
+  }
+}
+
 export async function handleGetAdminDashboard(
   authHeader: string | undefined,
-  timezone?: string
+  timezone?: string,
+  deps?: AdminAuthDeps & {
+    fetchCollections?: (idToken: string) => Promise<{
+      users: RawAdminUserDoc[];
+      opportunities: RawAdminOppDoc[];
+      extractionLogs: RawAdminExtractionLogDoc[];
+      feedback: RawAdminFeedbackDoc[];
+    }>;
+  }
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
-  const authResult = await requireAdminUser(authHeader);
+  const authResult = await requireAdminUser(authHeader, deps);
   if (!authResult.ok) {
     return {
       status: authResult.status,
-      payload: { ok: false, message: authResult.message },
+      payload: {
+        ok: false,
+        reason: authResult.reason,
+        message: authResult.message,
+      },
     };
   }
 
   try {
-    const [users, opportunities, extractionLogs, feedback, reminders] = await Promise.all([
-      listFirestoreCollection('users', authResult.idToken) as Promise<RawAdminUserDoc[]>,
-      listFirestoreCollection('opportunities', authResult.idToken) as Promise<RawAdminOppDoc[]>,
-      listFirestoreCollection('extractionLogs', authResult.idToken) as Promise<RawAdminExtractionLogDoc[]>,
-      listFirestoreCollection('feedback', authResult.idToken) as Promise<RawAdminFeedbackDoc[]>,
+    const [collections, reminders] = await Promise.all([
+      deps?.fetchCollections
+        ? deps.fetchCollections(authResult.idToken)
+        : Promise.all([
+            listCollectionLabeled<RawAdminUserDoc>('users', authResult.idToken),
+            listCollectionLabeled<RawAdminOppDoc>('opportunities', authResult.idToken),
+            listCollectionLabeled<RawAdminExtractionLogDoc>('extractionLogs', authResult.idToken),
+            listCollectionLabeled<RawAdminFeedbackDoc>('feedback', authResult.idToken),
+          ]).then(([users, opportunities, extractionLogs, feedback]) => ({
+            users,
+            opportunities,
+            extractionLogs,
+            feedback,
+          })),
       fetchLast7DaysReminders(),
     ]);
 
     const data = computeAdminDashboardData({
-      users,
-      opportunities,
-      extractionLogs,
-      feedback,
+      users: collections.users,
+      opportunities: collections.opportunities,
+      extractionLogs: collections.extractionLogs,
+      feedback: collections.feedback,
       reminders,
       timezone,
     });
@@ -306,9 +423,11 @@ export async function handleGetAdminDashboard(
         : 500;
     const message =
       err instanceof Error ? err.message : 'Could not load admin dashboard metrics.';
+    const reason = status === 403 ? 'firestore_collection_forbidden' : 'server_error';
+    console.warn(`[admin/dashboard] Collection fetch failed (${status}, ${reason}):`, message);
     return {
       status: status === 403 ? 403 : 500,
-      payload: { ok: false, message },
+      payload: { ok: false, reason, message },
     };
   }
 }
@@ -316,13 +435,18 @@ export async function handleGetAdminDashboard(
 export async function handlePatchAdminFeedback(
   authHeader: string | undefined,
   feedbackId: string,
-  body: unknown
+  body: unknown,
+  deps?: AdminAuthDeps
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
-  const authResult = await requireAdminUser(authHeader);
+  const authResult = await requireAdminUser(authHeader, deps);
   if (!authResult.ok) {
     return {
       status: authResult.status,
-      payload: { ok: false, message: authResult.message },
+      payload: {
+        ok: false,
+        reason: authResult.reason,
+        message: authResult.message,
+      },
     };
   }
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { extractBearerToken, verifyFirebaseUser } from './server/authVerify.ts';
 import {
+  handleCheckAdminAccess,
   handleGetAdminDashboard,
   handlePatchAdminFeedback,
 } from './server/adminService.ts';
@@ -154,6 +155,21 @@ async function startServer() {
     }
   });
 
+  app.get('/api/admin/check', async (req, res) => {
+    try {
+      const result = await handleCheckAdminAccess(req.headers.authorization);
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error('[admin/check] Unhandled route error:', err);
+      res.status(500).json({
+        ok: false,
+        isAdmin: false,
+        reason: 'server_error',
+        message: 'Could not verify admin access right now.',
+      });
+    }
+  });
+
   app.get('/api/admin/dashboard', async (req, res) => {
     try {
       const tz = typeof req.query.tz === 'string' ? req.query.tz : undefined;
@@ -161,7 +177,11 @@ async function startServer() {
       res.status(result.status).json(result.payload);
     } catch (err) {
       console.error('[admin/dashboard] Unhandled route error:', err);
-      res.status(500).json({ ok: false, message: 'Could not load admin dashboard.' });
+      res.status(500).json({
+        ok: false,
+        reason: 'server_error',
+        message: 'Could not load admin dashboard.',
+      });
     }
   });
 
@@ -175,7 +195,11 @@ async function startServer() {
       res.status(result.status).json(result.payload);
     } catch (err) {
       console.error('[admin/feedback] Unhandled route error:', err);
-      res.status(500).json({ ok: false, message: 'Could not update feedback.' });
+      res.status(500).json({
+        ok: false,
+        reason: 'server_error',
+        message: 'Could not update feedback.',
+      });
     }
   });
 

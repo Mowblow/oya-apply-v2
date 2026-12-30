@@ -670,7 +670,7 @@ export function ProfileScreen({
                 <FeedbackIcon className="h-5 w-5 shrink-0" />
                 <span>Send feedback</span>
               </Button>
-              {profile.is_admin === true && onOpenAdmin && (
+              {onOpenAdmin && (
                 <Button
                   type="button"
                   variant="secondary"

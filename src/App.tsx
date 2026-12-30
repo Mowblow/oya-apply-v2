@@ -12,6 +12,11 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
+import {
+  formatAdminDenyConsoleMessage,
+  resolveAdminRouteDecision,
+  type AdminAccessState,
+} from './lib/adminAccess';
 import { readCachedLastActiveMs, shouldUpdateLastActive, writeCachedLastActiveMs } from './lib/activity';
 import { isUserEmailReady, mapFirebaseAuthError } from './lib/authHelpers';
 import {
@@ -50,6 +55,7 @@ import {
   type ThemePreference,
 } from './lib/theme';
 import { AddScreen, type AddDraftState } from './components/AddScreen';
+import { AdminAccessScreen } from './components/AdminAccessScreen';
 import { AdminDashboardScreen } from './components/AdminDashboardScreen';
 import { AppShellExtrasContext } from './components/AppShell';
 import {
@@ -94,9 +100,17 @@ export default function App() {
   const reconciledUidRef = useRef<string | null>(null);
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
+
+  const [adminAccess, setAdminAccess] = useState<AdminAccessState>({
+    status: 'loading',
+    uid: null,
+  });
+  const [adminCheckNonce, setAdminCheckNonce] = useState(0);
+  const loggedAdminDenyKeyRef = useRef<string | null>(null);
 
   const [screen, setScreen] = useState<Screen>(() =>
     typeof window !== 'undefined' && window.location.pathname === '/admin'
@@ -174,26 +188,128 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Redirect non-admins away from /admin to the tracker
+  // Single source of truth for admin access: verify ID token & read is_admin on the server
   useEffect(() => {
     if (!authReady) return;
-    const onAdminPath =
-      screen === 'admin' ||
-      (typeof window !== 'undefined' && window.location.pathname === '/admin');
-    if (!onAdminPath) return;
-
-    const shouldRedirect =
-      !user ||
-      !isUserEmailReady(user) ||
-      (profile !== null && profile.is_admin !== true);
-
-    if (shouldRedirect) {
-      if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
-        window.history.replaceState({}, '', '/');
-      }
-      setScreen('tracker');
+    if (!user || !isUserEmailReady(user)) {
+      setAdminAccess({
+        status: 'denied',
+        uid: user?.uid ?? null,
+        reason: !user ? 'no_token' : 'email_not_verified',
+        message: !user
+          ? 'No signed-in user or Firebase ID token.'
+          : 'Your email address is not verified yet.',
+      });
+      return;
     }
-  }, [authReady, user, profile, screen]);
+
+    let cancelled = false;
+    const uid = user.uid;
+    setAdminAccess({ status: 'loading', uid });
+
+    void (async () => {
+      try {
+        const token = await user.getIdToken();
+        if (!token) {
+          if (!cancelled) {
+            setAdminAccess({
+              status: 'denied',
+              uid,
+              reason: 'no_token',
+              message: 'No Firebase ID token available.',
+            });
+          }
+          return;
+        }
+
+        const res = await fetch('/api/admin/check', {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          isAdmin?: boolean;
+          reason?: string;
+          message?: string;
+        };
+
+        if (cancelled) return;
+        if (res.ok && json.ok && json.isAdmin === true) {
+          setAdminAccess({ status: 'allowed', uid });
+          return;
+        }
+
+        const reason =
+          json.reason ||
+          (res.status === 401
+            ? 'no_token'
+            : res.status === 403
+              ? 'is_admin_missing_or_false'
+              : 'server_error');
+        const message = json.message || `Server returned HTTP ${res.status}.`;
+        setAdminAccess({ status: 'denied', uid, reason, message });
+      } catch (err) {
+        if (cancelled) return;
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Network error calling /api/admin/check.';
+        setAdminAccess({ status: 'denied', uid, reason: 'server_error', message });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, adminCheckNonce]);
+
+  const adminDecision = resolveAdminRouteDecision({
+    authReady,
+    hasUser: Boolean(user),
+    userUid: user?.uid ?? null,
+    emailReady: Boolean(user && isUserEmailReady(user)),
+    adminAccess:
+      profileLoadError && adminAccess.status === 'allowed'
+        ? {
+            status: 'denied',
+            uid: user?.uid ?? null,
+            reason: 'server_error',
+            message: profileLoadError,
+          }
+        : adminAccess,
+    hasProfile: Boolean(profile),
+  });
+
+  // Log the exact admin denial reason to the console when viewing /admin
+  useEffect(() => {
+    if (screen !== 'admin' || adminDecision !== 'denied') {
+      loggedAdminDenyKeyRef.current = null;
+      return;
+    }
+    const reason = profileLoadError
+      ? 'server_error'
+      : adminAccess.status === 'denied'
+        ? adminAccess.reason
+        : !user
+          ? 'no_token'
+          : !isUserEmailReady(user)
+            ? 'email_not_verified'
+            : 'server_error';
+    const message = profileLoadError
+      ? profileLoadError
+      : adminAccess.status === 'denied'
+        ? adminAccess.message
+        : !user
+          ? 'No signed-in user or Firebase ID token.'
+          : 'Your email address is not verified yet.';
+    const logKey = `${user?.uid ?? 'anon'}:${reason}:${message}`;
+    if (loggedAdminDenyKeyRef.current !== logKey) {
+      loggedAdminDenyKeyRef.current = logKey;
+      console.error(formatAdminDenyConsoleMessage(reason, message));
+    }
+  }, [screen, adminDecision, adminAccess, profileLoadError, user]);
 
   // Update lastActiveAt on the user's profile at most once per hour
   useEffect(() => {
@@ -225,6 +341,7 @@ export default function App() {
       setUser(nextUser);
       if (nextUser) {
         setIsDemo(false);
+        setProfileLoadError(null);
         if (isUserEmailReady(nextUser)) {
           setDataLoading(true);
           try {
@@ -241,6 +358,9 @@ export default function App() {
             });
           } catch (err) {
             console.error(err);
+            setProfileLoadError(
+              err instanceof Error && err.message ? err.message : 'Failed to load profile.'
+            );
             setDataLoading(false);
           }
         } else {
@@ -251,6 +371,7 @@ export default function App() {
         }
       } else if (!isDemoRef.current) {
         setProfile(null);
+        setProfileLoadError(null);
         reconciledUidRef.current = null;
       }
       setAuthReady(true);
@@ -954,6 +1075,39 @@ export default function App() {
     }
   };
 
+  const navigateScreen = (next: Exclude<Screen, 'admin'>) => {
+    if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
+      window.history.pushState({}, '', '/');
+    }
+    setScreen(next);
+  };
+
+  if (screen === 'admin') {
+    if (adminDecision === 'loading') {
+      return (
+        <AdminAccessScreen
+          mode="loading"
+          isSignedIn={Boolean(user)}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onBackToTracker={() => navigateScreen('tracker')}
+        />
+      );
+    }
+    if (adminDecision === 'denied') {
+      return (
+        <AdminAccessScreen
+          mode="denied"
+          isSignedIn={Boolean(user)}
+          effectiveTheme={effectiveTheme}
+          onToggleTheme={handleToggleTheme}
+          onBackToTracker={() => navigateScreen('tracker')}
+          onRetry={user ? () => setAdminCheckNonce((n) => n + 1) : undefined}
+        />
+      );
+    }
+  }
+
   if (!authReady && !isDemo) {
     return (
       <div className="min-h-dvh bg-[var(--oya-bg)] text-[var(--oya-text)] flex items-center justify-center p-6">
@@ -992,7 +1146,7 @@ export default function App() {
     );
   }
 
-  if (profile && profile.onboarded !== true) {
+  if (screen !== 'admin' && profile && profile.onboarded !== true) {
     return (
       <OnboardingScreen
         profile={profile}
@@ -1022,16 +1176,15 @@ export default function App() {
     setScreen('profile');
   };
 
-  const navigateScreen = (next: Exclude<Screen, 'admin'>) => {
-    if (typeof window !== 'undefined' && window.location.pathname === '/admin') {
-      window.history.pushState({}, '', '/');
-    }
-    setScreen(next);
-  };
+  const serverIsAdmin = Boolean(
+    user &&
+      isUserEmailReady(user) &&
+      adminAccess.status === 'allowed' &&
+      adminAccess.uid === user.uid
+  );
 
   const openAdminDashboard = () => {
-    if (profile?.is_admin !== true) {
-      navigateScreen('tracker');
+    if (!serverIsAdmin) {
       return;
     }
     if (typeof window !== 'undefined' && window.location.pathname !== '/admin') {
@@ -1073,10 +1226,11 @@ export default function App() {
     <AppShellExtrasContext.Provider
       value={{
         onOpenFeedback: () => setFeedbackOpen(true),
-        onOpenAdmin: profile?.is_admin === true ? openAdminDashboard : undefined,
+        onOpenAdmin: serverIsAdmin ? openAdminDashboard : undefined,
+        isAdmin: serverIsAdmin,
       }}
     >
-      {screen === 'admin' && Boolean(user) && profile?.is_admin === true && profile && (
+      {screen === 'admin' && adminDecision === 'allowed' && profile && (
         <AdminDashboardScreen
           profile={profile}
           opportunities={opportunities}
@@ -1092,7 +1246,14 @@ export default function App() {
           }}
           onOpenAdd={() => navigateScreen('add')}
           getIdToken={getIdToken}
-          onUnauthorized={() => navigateScreen('tracker')}
+          onAccessDenied={(reason, message) => {
+            setAdminAccess({
+              status: 'denied',
+              uid: user?.uid ?? null,
+              reason,
+              message,
+            });
+          }}
         />
       )}
 
@@ -1275,7 +1436,7 @@ export default function App() {
             navigateScreen('add');
           }}
           onOpenFeedback={() => setFeedbackOpen(true)}
-          onOpenAdmin={profile.is_admin === true ? openAdminDashboard : undefined}
+          onOpenAdmin={serverIsAdmin ? openAdminDashboard : undefined}
           onChangeThemePreference={handleChangeThemePreference}
           onBack={() => navigateScreen(profileReturnScreen)}
           onSaveProfile={handleSaveProfile}
